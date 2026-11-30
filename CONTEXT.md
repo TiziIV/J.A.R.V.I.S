@@ -1596,3 +1596,48 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
 - **Llamadas programáticas directas fuera del runtime:** esta Tarea 1 no modifica `TransactionManager` ni `ChainOrchestrator` (módulos cerrados N5); por tanto, una invocación directa por código Python a `ChainOrchestrator` o `FileEditorSkill` que eluda `main.py`, `BrainManager`, `SkillManager` y `GoalEngine` no pasa automáticamente por `RuntimeReadiness` hasta incorporar la fachada `JarvisRuntime` y contratos unificados en las Tareas 2–4 de N9.1.
 - **Hardware físico de voz:** no se ejecutó validación física con micrófono, wake word, STT ni altavoces reales (la ruta VOICE se probó con mocks/dobles).
 - **Pendiente para continuar N9.1:** Tarea 2 (registro unificado de herramientas / alineación `SkillManager`–`IntentRouter`–`TOOLS_SCHEMA`), Tarea 3 (`ApprovalChannel` desacoplado) y Tarea 4 (fachada `JarvisRuntime` e integración transversal).
+
+---
+
+## Fase N9.1 / Tarea 1 — Remediación bloqueante `N91T1-F01` (2026-11-30)
+
+**Estado:** **Remediación `N91T1-F01` aplicada y verificada; pendiente de nueva auditoría independiente para aprobación de N9.1 / Tarea 1.** Commit de referencia auditado: `18187951b6bc183372ef925ec7bc8342ebbff5de`. **N9.1 sigue en curso** (Tareas 2–4 no iniciadas; sin tag nuevo, última versión `v5.5.0`).
+
+### 1. Causa Raíz y Solución Aplicada
+
+- Prompt completo registrado en `prompts_history.txt` (excluido de Git).
+- **`src/memory/console.py`:**
+  - Centraliza las listas canónicas de subcomandos de `/memoria` (`MEMORY_HELP_SUBCOMMANDS`, `MEMORY_READ_SUBCOMMANDS` = `{"buscar", "listar", "ver"}`, `MEMORY_MUTATING_SUBCOMMANDS` = `{"corregir", "confirmar", "olvidar", "purgar", "importar-preferencias", "backup", "restaurar"}`).
+  - Añade parámetro opcional `db_path` en `MemoryConsoleHandler` propagado a `_has_existing_or_live_db()` (que mantiene `os.stat()` fail-closed).
+  - En `_cmd_search`, `_cmd_list` y `_cmd_view`, evita instanciar `self.engine` y crear `experiences.db` cuando no existe base ni motor vivo.
+- **`main.py`:**
+  - Alinea las guardas de `/memoria` con las constantes canónicas de `src.memory.console` (importadas de forma diferida solo al recibir `/memoria`, preservando el lazy-loading de arranque `TEXT`).
+  - Rechaza cualquier subcomando mutante antes de instanciar `MemoryConsoleHandler`, `MemoryEngine` o `ExperienceStore` cuando `not active_readiness.allow_mutable_operations`, `not active_readiness.allow_n8_writes` o `n8_status in {BLOCKED, DEGRADED}`.
+  - En subcomandos de lectura, respeta `active_readiness.allow_n8_reads`, `allow_history` y modo privado sin crear nunca `experiences.db` si está ausente.
+  - Maneja subcomandos desconocidos de forma conservadora (fail-closed, sin crear motor ni habilitar escritura).
+  - Corrige `_resolve_existing_n8_db_path()`, `_n5_rollback_execution_provider()`, `_ensure_engine_n5_and_privacy_wired()`, `attach_existing_memory_engine()`, `_ensure_memory_engine()`, `_ensure_memory_capture_service()`, `_ensure_memory_handler()`, `_ensure_orchestrator()` y `run_voice_session()` para propagar consistentemente `db_path` y `journal_dir` efectivos de la sesión y prohibir `ExperienceStore(auto_initialize=True)` cuando la DB está ausente y `allow_n8_writes`/`allow_mutable_operations` o el modo privado no permiten escribir, sin ocultar `PermissionError`/`OSError` ni recrear bases corruptas.
+- **`src/memory/engine.py`:**
+  - `MemoryEngine.revoke_memory()` invoca ahora `self._ensure_pending_invalidations_applied_for_read()` antes de ejecutar `self.store.revoke_memory(...)`, igualando el contrato fail-closed de `correct_memory()` y `confirm_memory()`.
+- **`tests/test_runtime_readiness_n9_1.py`:**
+  - Corrige `test_07` y `test_08` para inyectar `PermissionError`/`OSError` desde `os.stat` (ejercitando la conversión real en `inspect_journal_directory_status`).
+  - Corrige `test_09` para construir una transacción firmada válida (`COMMITTED` + `ROLLBACK_PARTIAL` vía `log_operation_rolled_back`) exigiendo estrictamente `N5InspectionStatus.AMBIGUOUS_STATE`.
+  - Agrega 8 pruebas de regresión aisladas (`test_27`–`test_34`) cubriendo el bloqueo sin creación de DB/locks/directorios en `olvidar`, `confirmar`, `corregir`, `importar-preferencias` y subcomandos desconocidos (N5 `BLOCKED` con DB ausente y preexistente), N5 `READY_CLEAN` + N8 `BLOCKED`, lecturas en instalación limpia sin creación de DB, `db_path` y `journal_dir` personalizados, `revoke_memory()` con invalidación pendiente y fallo cerrado, y modo privado.
+
+### 2. Verificaciones Realmente Ejecutadas
+
+- **Compilación (`py_compile`):** `main.py`, `src/memory/console.py`, `src/memory/engine.py`, `tests/test_runtime_readiness_n9_1.py` -> **OK (código 0)**.
+- **Higiene de diff (`git diff --check`):** **OK (código 0)**.
+- **Suite N9.1 (`tests.test_runtime_readiness_n9_1 -v`, `JARVIS_ENV=test`):** **34/34 OK en 23.092 s**.
+- **Suites dirigidas N5–N8 + Multi-Brain (13 suites, `JARVIS_ENV=test`):** **289/289 OK en 240.084 s**.
+- **Suite global completa (`unittest discover -s tests -p "test_*.py"`, `JARVIS_ENV=test`):** **700/700 OK en 298.370 s** (0 fallos, 0 errores, 0 omitidos).
+- **Verificación independiente de no reproducibilidad (`N91T1-F01` y lazy-loading `TEXT`):** `C2` (`db_created_despite_n5_blocked=False`, `imported_count_in_db=0`), `C2b` (`db_created=False`, `imported_count=0`), `D2` (`0` módulos pesados cargados y `0` archivos creados en subproceso `main.main([])`).
+- **Integridad de `data/` real (comparada antes y después):**
+  - `data/file_editor_audit.jsonl`: **283.090 bytes**, SHA-256 `a556adf1e3446dc23ebdd544e873b9623803d772fc273595b59dac27badda139` (intacto).
+  - `data/memory_store.json`: **1.218 bytes**, SHA-256 `83640eaadff5e33feb9126f6eebb9f7960f924f01bb3a1968468014223341222` (intacto).
+  - `data/experiences.db`, `data/goals/` y `data/transactions/`: inexistentes.
+
+### 3. Limitaciones y Pendientes
+
+- **Aprobación pendiente:** sujeta a nueva auditoría independiente sobre el commit de remediación.
+- **No modificado por alcance:** `GoalConsoleHandler` (`N91T1-F04`, severidad `LOW`) y llamadas programáticas directas fuera del runtime (`TransactionManager`/`ChainOrchestrator` cerrados en N5; reservado para Tareas 2–4 de N9.1).
+- **Hardware físico de voz:** validación física de micrófono, wake word, STT CUDA y altavoces continúa pendiente de prueba manual sobre hardware real.

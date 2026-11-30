@@ -64,6 +64,7 @@ from src.memory.models import (
     ExecutionVerificationEvidence,
     MemoryCategory,
     MemoryCreateInput,
+    MemoryPersistenceError,
     MemoryProvenance,
     MemoryScopeType,
     MemorySource,
@@ -518,13 +519,21 @@ class TestRuntimeReadinessN91(unittest.TestCase):
         self.assertTrue(res.readiness.allow_readonly_conversation)
 
     def test_07_n5_inaccessible_directory_permission_error_blocks_fail_closed(self) -> None:
-        """07: Directorio N5 inaccesible (`PermissionError`) NO se trata como ausente -> BLOCKED."""
+        """07: Directorio N5 inaccesible (`PermissionError` desde `os.stat`) -> BLOCKED (INACCESSIBLE)."""
         self.journal_dir.mkdir(parents=True, exist_ok=True)
+        target_norm = os.path.normcase(os.path.abspath(str(self.journal_dir)))
+        real_stat = os.stat
+
+        def _deny_journal_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                if os.path.normcase(os.path.abspath(os.fspath(path))) == target_norm:
+                    raise PermissionError("Acceso denegado a transactions/")
+            except TypeError:
+                pass
+            return real_stat(path, *args, **kwargs)
+
         bm = self._make_brain_manager()
-        with patch(
-            "src.brain.transaction_manager.inspect_journal_directory_status",
-            side_effect=PermissionError("Acceso denegado a transactions/"),
-        ):
+        with patch("os.stat", side_effect=_deny_journal_stat):
             res = evaluate_runtime_startup(
                 input_mode="TEXT",
                 brain_manager=bm,
@@ -536,13 +545,21 @@ class TestRuntimeReadinessN91(unittest.TestCase):
         self.assertFalse(res.readiness.allow_mutable_operations)
 
     def test_08_n5_io_error_inspecting_directory_blocks_fail_closed(self) -> None:
-        """08: Error de E/S (`OSError`) inspeccionando directorio N5 -> BLOCKED (IO_ERROR)."""
+        """08: Error de E/S (`OSError` desde `os.stat`) inspeccionando directorio N5 -> BLOCKED (IO_ERROR)."""
         self.journal_dir.mkdir(parents=True, exist_ok=True)
+        target_norm = os.path.normcase(os.path.abspath(str(self.journal_dir)))
+        real_stat = os.stat
+
+        def _io_error_journal_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                if os.path.normcase(os.path.abspath(os.fspath(path))) == target_norm:
+                    raise OSError("Error de dispositivo de E/S")
+            except TypeError:
+                pass
+            return real_stat(path, *args, **kwargs)
+
         bm = self._make_brain_manager()
-        with patch(
-            "src.brain.transaction_manager.inspect_journal_directory_status",
-            side_effect=OSError("Error de dispositivo de E/S"),
-        ):
+        with patch("os.stat", side_effect=_io_error_journal_stat):
             res = evaluate_runtime_startup(
                 input_mode="TEXT",
                 brain_manager=bm,
@@ -554,42 +571,25 @@ class TestRuntimeReadinessN91(unittest.TestCase):
         self.assertFalse(res.readiness.allow_mutable_operations)
 
     def test_09_n5_ambiguous_state_blocks_mutables(self) -> None:
-        """09: Estado ambiguo persistido (ej. `ROLLING_BACK` sin recovery exitoso) bloquea mutables."""
-        # Construimos una transacción cuyo snapshot indica estado ambiguo no recuperable (ROLLBACK_PARTIAL).
-        self.journal_dir.mkdir(parents=True, exist_ok=True)
-        tx_id = "tx-ambiguous-009"
-        snap_payload = {
-            "transaction_id": tx_id,
-            "execution_id": "exec-n91-t09",
-            "state": "COMMITTED",
-            "approval_hash": "a" * 64,
-            "created_at": "2026-11-30T00:00:00+00:00",
-            "updated_at": "2026-11-30T00:00:01+00:00",
-            "last_seq": 1,
-            "last_event_sha256": "0" * 64,
-            "operations": [
-                {
-                    "operation_id": "op-1",
-                    "action": "set_ini_key",
-                    "file_path": str((self.workspace_dir / "a.ini").resolve()),
-                    "stage": "ROLLED_BACK",
-                    "backup_path": None,
-                    "before_sha256": None,
-                    "after_sha256": None,
-                },
-                {
-                    "operation_id": "op-2",
-                    "action": "set_ini_key",
-                    "file_path": str((self.workspace_dir / "b.ini").resolve()),
-                    "stage": "APPLIED",
-                    "backup_path": None,
-                    "before_sha256": None,
-                    "after_sha256": None,
-                },
-            ],
-        }
-        # El WAL tiene firma de evento inconsistente o faltante / estado mixto -> bloqueo seguro.
-        (self.journal_dir / f"{tx_id}.tx.json").write_text(json.dumps(snap_payload), encoding="utf-8")
+        """09: Transacción firmada válida en estado ambiguo (`COMMITTED` + `ROLLBACK_PARTIAL`) -> AMBIGUOUS_STATE."""
+        _editor, tx_mgr, orch = self._build_editor_and_orchestrator()
+        cfg_a = self.workspace_dir / "t09_a.ini"
+        cfg_b = self.workspace_dir / "t09_b.ini"
+        cfg_a.write_text("[ScalabilityGroups]\nsg.ShadowQuality=3\n", encoding="utf-8")
+        cfg_b.write_text("[ScalabilityGroups]\nsg.TextureQuality=3\n", encoding="utf-8")
+        h0_a = compute_sha256_file(cfg_a)
+
+        op1 = self._make_ini_op("op-1", cfg_a, "sg.ShadowQuality", "3", "1")
+        op2 = self._make_ini_op("op-2", cfg_b, "sg.TextureQuality", "3", "1")
+        plan, app_hash, token = self._prepare_and_authorize(orch, "exec-n91-t09", [op1, op2])
+        orch.execute_approved_plan(plan, approval_hash=app_hash, authorization_token=token)
+
+        # Persistimos un evento WAL firmado y snapshot válido donde op-1 figura ROLLED_BACK
+        # mientras la transacción permanece COMMITTED y op-2 sigue APPLIED -> ROLLBACK_PARTIAL real.
+        tx_committed = tx_mgr.get_latest_transaction_for_execution("exec-n91-t09")
+        self.assertIsNotNone(tx_committed)
+        assert tx_committed is not None
+        tx_mgr.log_operation_rolled_back(tx_committed, "op-1", restored_sha256=h0_a)
 
         bm = self._make_brain_manager()
         res = evaluate_runtime_startup(
@@ -599,11 +599,8 @@ class TestRuntimeReadinessN91(unittest.TestCase):
             db_path=self.db_path,
         )
         self.assertEqual(res.readiness.n5.status, SubsystemReadiness.BLOCKED)
+        self.assertEqual(res.readiness.n5.inspection_status, N5InspectionStatus.AMBIGUOUS_STATE)
         self.assertFalse(res.readiness.allow_mutable_operations)
-        self.assertIn(
-            res.readiness.n5.inspection_status,
-            {N5InspectionStatus.AMBIGUOUS_STATE, N5InspectionStatus.CORRUPT_JOURNAL},
-        )
 
     def test_10_n5_clean_confirmed_state_enables_mutables(self) -> None:
         """10: Estado limpio confirmado (`COMMITTED` íntegro en disco) -> N5 READY y mutables habilitadas."""
@@ -1184,6 +1181,489 @@ class TestRuntimeReadinessN91(unittest.TestCase):
         self.assertIn("El chat funciona aun con N8 bloqueado.", joined)
         self.assertEqual(self.db_path.read_bytes(), corrupt_payload)
         self.assertEqual(bm.last_n8_validation_reason, "n8_readiness_blocked")
+
+    # ==================================================================
+    # REMEDIACIÓN N91T1-F01 — GUARDAS `/memoria`, RUTAS Y `revoke_memory` (27–34)
+    # ==================================================================
+
+    def _write_sample_preferences_json(self, target_path: Path) -> Path:
+        """Escribe un archivo `memory_store.json` sintético válido para pruebas aisladas de importación."""
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "preferences": {
+                "estilo_respuesta": "Respuestas técnicas concisas en español",
+            },
+            "turns": [],
+        }
+        target_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return target_path
+
+    def test_27_n91t1_f01_n5_blocked_absent_db_blocks_all_four_mutating_memoria_subcommands(self) -> None:
+        """27 (N91T1-F01): Con N5 BLOCKED y DB ausente (N8 READY_CLEAN), olvidar/confirmar/corregir/importar-preferencias se rechazan sin crear DB ni locks."""
+        self._create_persisted_recovery_failed_tx(execution_id="exec-n91-t27")
+        prefs_file = self._write_sample_preferences_json(self.run_root / "prefs_t27.json")
+        default_sandbox_db = (ISOLATED_SANDBOX_ROOT / "experiences.db").resolve()
+        default_sandbox_db_before = default_sandbox_db.exists()
+
+        cases = [
+            ("olvidar", "/memoria olvidar mem-inexistente motivo prueba"),
+            ("confirmar", "/memoria confirmar mem-inexistente"),
+            ("corregir", "/memoria corregir mem-inexistente nuevo contenido"),
+            ("importar-preferencias", f'/memoria importar-preferencias "{prefs_file}"'),
+            ("desconocido", "/memoria accion-desconocida foo"),
+        ]
+
+        for label, command in cases:
+            with self.subTest(subcmd=label):
+                nested_dir = self.run_root / f"absent_n8_{label}"
+                absent_db = nested_dir / "experiences.db"
+                absent_lock = nested_dir / "experiences.db.lock"
+                self.assertFalse(nested_dir.exists())
+
+                bm = self._make_brain_manager()
+                outputs: list[str] = []
+                cmds = iter([command, "salir"])
+
+                with patch.dict(os.environ, {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.run_root)}):
+                    with patch(
+                        "src.memory.store.ExperienceStore.__init__",
+                        wraps=ExperienceStore.__init__,
+                    ) as store_init_spy:
+                        jarvis_main.run_console_session(
+                            bm,
+                            enable_tts=False,
+                            input_fn=lambda _: next(cmds),
+                            output_fn=outputs.append,
+                            journal_dir=self.journal_dir,
+                            db_path=absent_db,
+                        )
+                        self.assertEqual(
+                            store_init_spy.call_count,
+                            0,
+                            f"No debe instanciarse ExperienceStore para `/memoria {label}` con N5 BLOCKED.",
+                        )
+
+                self.assertIsNotNone(bm.runtime_readiness)
+                assert bm.runtime_readiness is not None
+                self.assertEqual(bm.runtime_readiness.n5.status, SubsystemReadiness.BLOCKED)
+                self.assertEqual(bm.runtime_readiness.n8.status, SubsystemReadiness.READY_CLEAN)
+                self.assertFalse(bm.runtime_readiness.allow_mutable_operations)
+                self.assertFalse(bm.runtime_readiness.allow_n8_writes)
+                self.assertIsNone(bm.memory_engine)
+                self.assertFalse(nested_dir.exists(), f"Se creó directorio de persistencia para {label}.")
+                self.assertFalse(absent_db.exists(), f"Se creó experiences.db para {label}.")
+                self.assertFalse(absent_lock.exists(), f"Se creó .db.lock para {label}.")
+                self.assertEqual(default_sandbox_db.exists(), default_sandbox_db_before)
+
+                joined = "\n".join(outputs).lower()
+                self.assertIn("bloqueadas", joined)
+                self.assertTrue("n5" in joined or "recovery_failed" in joined or "blocked" in joined)
+
+    def test_28_n91t1_f01_n5_blocked_preexisting_db_blocks_all_mutating_memoria_commands(self) -> None:
+        """28 (N91T1-F01): Con N5 BLOCKED y DB preexistente, todas las mutaciones `/memoria` quedan bloqueadas y la DB intacta."""
+        self._create_persisted_recovery_failed_tx(execution_id="exec-n91-t28")
+        _, mem_id = self._seed_valid_n8_db(register_journal=self.journal_dir)
+        assert mem_id is not None
+        prefs_file = self._write_sample_preferences_json(self.run_root / "prefs_t28.json")
+
+        bm = self._make_brain_manager()
+        outputs: list[str] = []
+        cmds = iter(
+            [
+                f"/memoria olvidar {mem_id} motivo",
+                f"/memoria confirmar {mem_id}",
+                f"/memoria corregir {mem_id} texto alterado",
+                f'/memoria importar-preferencias "{prefs_file}"',
+                f"/memoria purgar {mem_id}",
+                "/memoria backup",
+                "salir",
+            ]
+        )
+        with patch.dict(os.environ, {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.run_root)}):
+            jarvis_main.run_console_session(
+                bm,
+                enable_tts=False,
+                input_fn=lambda _: next(cmds),
+                output_fn=outputs.append,
+                journal_dir=self.journal_dir,
+                db_path=self.db_path,
+            )
+
+        assert bm.runtime_readiness is not None
+        self.assertEqual(bm.runtime_readiness.n5.status, SubsystemReadiness.BLOCKED)
+        self.assertEqual(bm.runtime_readiness.n8.status, SubsystemReadiness.BLOCKED)
+        self.assertFalse(bm.runtime_readiness.allow_mutable_operations)
+        self.assertFalse(bm.runtime_readiness.allow_n8_writes)
+        self.assertIsNone(bm.memory_engine)
+
+        # Verificar que el recuerdo preexistente no sufrió mutaciones.
+        store_check = ExperienceStore(db_path=self.db_path, auto_initialize=False)
+        rec = store_check.get_memory(mem_id)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.status, MemoryStatus.ACTIVE)
+        self.assertEqual(rec.revision_number, 1)
+        self.assertEqual(len(store_check.list_memories(status=None, limit=50)), 1)
+
+    def test_29_n91t1_f01_n5_ready_n8_blocked_enforces_read_and_write_capabilities(self) -> None:
+        """29 (N91T1-F01): Con N5 READY_CLEAN y N8 BLOCKED (DB corrupta), lecturas y escrituras N8 se bloquean sin dañar DB ni bloquear N5."""
+        corrupt_bytes = b"CORRUPT_HEADER_T29_NEVER_OVERWRITE"
+        self.db_path.write_bytes(corrupt_bytes)
+        prefs_file = self._write_sample_preferences_json(self.run_root / "prefs_t29.json")
+
+        bm = self._make_brain_manager()
+        outputs: list[str] = []
+        cmds = iter(
+            [
+                "/memoria listar",
+                "/memoria buscar prueba",
+                "/memoria ver mem-1",
+                "/memoria olvidar mem-1",
+                "/memoria confirmar mem-1",
+                "/memoria corregir mem-1 nuevo",
+                f'/memoria importar-preferencias "{prefs_file}"',
+                "/memoria ayuda",
+                "salir",
+            ]
+        )
+        with patch.dict(os.environ, {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.run_root)}):
+            jarvis_main.run_console_session(
+                bm,
+                enable_tts=False,
+                input_fn=lambda _: next(cmds),
+                output_fn=outputs.append,
+                journal_dir=self.journal_dir,
+                db_path=self.db_path,
+            )
+
+        assert bm.runtime_readiness is not None
+        self.assertEqual(bm.runtime_readiness.n5.status, SubsystemReadiness.READY_CLEAN)
+        self.assertEqual(bm.runtime_readiness.n8.status, SubsystemReadiness.BLOCKED)
+        self.assertTrue(bm.runtime_readiness.allow_mutable_operations)
+        self.assertFalse(bm.runtime_readiness.allow_n8_reads)
+        self.assertFalse(bm.runtime_readiness.allow_n8_writes)
+        self.assertEqual(self.db_path.read_bytes(), corrupt_bytes)
+        self.assertFalse(self.journal_dir.exists())
+
+        n8_blocked_lines = [line for line in outputs if "Memoria a largo plazo N8 no disponible" in line]
+        # 1 aviso de arranque + 7 subcomandos operativos bloqueados (ayuda sí se permite).
+        self.assertGreaterEqual(len(n8_blocked_lines), 8)
+        self.assertTrue(any("Comandos de memoria a largo plazo" in line for line in outputs))
+
+    def test_30_n91t1_f01_n5_ready_clean_absent_db_read_operations_do_not_create_db(self) -> None:
+        """30 (N91T1-F01): Con N5 READY_CLEAN y DB ausente, operaciones de lectura `/memoria` respetan `allow_n8_reads=False` y no crean la DB."""
+        nested_read_dir = self.run_root / "clean_read_n8"
+        absent_db = nested_read_dir / "experiences.db"
+        absent_lock = nested_read_dir / "experiences.db.lock"
+
+        bm = self._make_brain_manager()
+        outputs: list[str] = []
+        cmds = iter(
+            [
+                "/memoria listar",
+                "/memoria buscar arquitectura",
+                "/memoria ver mem-inexistente",
+                "/memoria ayuda",
+                "/memoria comando-invalido",
+                "salir",
+            ]
+        )
+        with patch.dict(os.environ, {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.run_root)}):
+            with patch(
+                "src.memory.store.ExperienceStore.__init__",
+                wraps=ExperienceStore.__init__,
+            ) as store_init_spy:
+                jarvis_main.run_console_session(
+                    bm,
+                    enable_tts=False,
+                    input_fn=lambda _: next(cmds),
+                    output_fn=outputs.append,
+                    journal_dir=self.journal_dir,
+                    db_path=absent_db,
+                )
+                self.assertEqual(store_init_spy.call_count, 0)
+
+        assert bm.runtime_readiness is not None
+        self.assertEqual(bm.runtime_readiness.n5.status, SubsystemReadiness.READY_CLEAN)
+        self.assertEqual(bm.runtime_readiness.n8.status, SubsystemReadiness.READY_CLEAN)
+        self.assertFalse(bm.runtime_readiness.allow_n8_reads)
+        self.assertTrue(bm.runtime_readiness.allow_n8_writes)
+        self.assertIsNone(bm.memory_engine)
+        self.assertFalse(nested_read_dir.exists())
+        self.assertFalse(absent_db.exists())
+        self.assertFalse(absent_lock.exists())
+        self.assertFalse(self.journal_dir.exists())
+
+    def test_31_n91t1_f01_custom_db_path_is_used_when_initialization_is_allowed(self) -> None:
+        """31 (N91T1-F01): Cuando la inicialización está permitida, `_ensure_memory_engine()` usa exactamente el `db_path` personalizado."""
+        custom_dir = self.run_root / "custom_db_target"
+        custom_db = custom_dir / "custom_experiences.db"
+        default_run_db = self.run_root / "experiences.db"
+        prefs_file = self._write_sample_preferences_json(self.run_root / "prefs_t31.json")
+
+        bm = self._make_brain_manager()
+        outputs: list[str] = []
+        cmds = iter(
+            [
+                f'/memoria importar-preferencias "{prefs_file}"',
+                "s",
+                "/memoria listar",
+                "salir",
+            ]
+        )
+        with patch.dict(os.environ, {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.run_root)}):
+            jarvis_main.run_console_session(
+                bm,
+                enable_tts=False,
+                input_fn=lambda _: next(cmds),
+                output_fn=outputs.append,
+                journal_dir=self.journal_dir,
+                db_path=custom_db,
+            )
+
+        self.assertTrue(custom_db.exists())
+        self.assertFalse(default_run_db.exists())
+        self.assertIsNotNone(bm.memory_engine)
+        assert bm.memory_engine is not None
+        self.assertEqual(bm.memory_engine.store.db_path.resolve(), custom_db.resolve())
+        reopened = ExperienceStore(db_path=custom_db, auto_initialize=False)
+        items = reopened.list_memories(status=MemoryStatus.ACTIVE, limit=20)
+        self.assertEqual(len(items), 1)
+        self.assertTrue(any("Importación completada" in line for line in outputs))
+
+    def test_32_n91t1_f01_custom_journal_dir_is_propagated_for_checks_and_reconciliation(self) -> None:
+        """32 (N91T1-F01): Un `journal_dir` personalizado en rama separada gobierna tanto el bloqueo como la reconciliación N5 -> N8."""
+        alt_journal = self.run_root / "isolated_alt_n5" / "custom_tx_journal"
+        alt_db_branch = self.run_root / "isolated_alt_n8" / "alt_experiences.db"
+        alt_db_branch.parent.mkdir(parents=True, exist_ok=True)
+        alt_journal.mkdir(parents=True, exist_ok=True)
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+
+        # (a) Reconciliación sobre `alt_journal` propagado a consola con DB en otra rama.
+        editor = FileEditorSkill(
+            authorized_roots=[self.workspace_dir, self.backup_dir],
+            backup_dir=self.backup_dir,
+            audit_logger=AuditLogger(self.audit_log_path),
+            sleep_fn=lambda _s: None,
+        )
+        tx_mgr = TransactionManager(editor, journal_dir=alt_journal, lock_timeout_sec=1.0)
+        orch = ChainOrchestrator(file_editor=editor, transaction_manager=tx_mgr)
+        cfg = self.workspace_dir / "t32_alt.ini"
+        cfg.write_text("[ScalabilityGroups]\nsg.ShadowQuality=3\n", encoding="utf-8")
+        op1 = self._make_ini_op("op-1", cfg, "sg.ShadowQuality", "3", "1")
+        plan, app_hash, token = self._prepare_and_authorize(orch, "exec-n91-t32-rb", [op1])
+        orch.execute_approved_plan(plan, approval_hash=app_hash, authorization_token=token)
+
+        # Sembrar recuerdo EXECUTION_VERIFIED sin registrar metadata de journal en la DB para
+        # comprobar que la propagación de `journal_dir` en `run_console_session` lo reconcilia.
+        orig_db = self.db_path
+        try:
+            self.db_path = alt_db_branch
+            _, mem_id = self._seed_valid_n8_db(execution_id="exec-n91-t32-rb", register_journal=None)
+        finally:
+            self.db_path = orig_db
+        assert mem_id is not None
+
+        orch.rollback_execution("exec-n91-t32-rb")
+
+        bm = self._make_brain_manager()
+        cmds = iter(["/memoria listar revocados", "salir"])
+        outputs: list[str] = []
+        with patch.dict(os.environ, {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.run_root)}):
+            jarvis_main.run_console_session(
+                bm,
+                enable_tts=False,
+                input_fn=lambda _: next(cmds),
+                output_fn=outputs.append,
+                journal_dir=alt_journal,
+                db_path=alt_db_branch,
+            )
+
+        assert bm.runtime_readiness is not None
+        self.assertIn("exec-n91-t32-rb", bm.runtime_readiness.n8.reconciled_execution_ids)
+        assert bm.memory_engine is not None
+        rec_after = bm.memory_engine.store.get_memory(mem_id)
+        assert rec_after is not None
+        self.assertEqual(rec_after.status, MemoryStatus.REVOKED)
+
+        # (b) RECOVERY_FAILED en `alt_journal` con `db_path` ausente bloquea `/memoria importar-preferencias`.
+        cfg2 = self.workspace_dir / "t32_rf.ini"
+        cfg2.write_text("[ScalabilityGroups]\nsg.ShadowQuality=3\nsg.TextureQuality=3\n", encoding="utf-8")
+        op_rf1 = self._make_ini_op("op-1", cfg2, "sg.ShadowQuality", "3", "1")
+        op_rf2 = self._make_ini_op("op-2", cfg2, "sg.TextureQuality", "3", "1", depends_on=["op-1"])
+        plan2, app_hash2, token2 = self._prepare_and_authorize(orch, "exec-n91-t32-rf", [op_rf1, op_rf2])
+
+        def _interrupt_t32(hook: str, _tx_id: str, op_id: Optional[str]) -> None:
+            if hook == "after_os_replace_before_applied" and op_id == "op-1":
+                raise SimulatedTransactionInterrupt("Interrupción controlada t32")
+
+        tx_mgr.journal.fault_injector = _interrupt_t32
+        with self.assertRaises(SimulatedTransactionInterrupt):
+            orch.execute_approved_plan(plan2, approval_hash=app_hash2, authorization_token=token2)
+        tx_mgr.journal.fault_injector = None
+        cfg2.write_text("[ScalabilityGroups]\nsg.ShadowQuality=99\nsg.TextureQuality=99\n", encoding="utf-8")
+        orch.recover_pending_transactions()
+
+        absent_alt_db = self.run_root / "isolated_alt_n8_absent" / "never_created.db"
+        prefs_file = self._write_sample_preferences_json(self.run_root / "prefs_t32.json")
+        bm2 = self._make_brain_manager()
+        cmds2 = iter([f'/memoria importar-preferencias "{prefs_file}"', "salir"])
+        out2: list[str] = []
+        with patch.dict(os.environ, {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.run_root)}):
+            jarvis_main.run_console_session(
+                bm2,
+                enable_tts=False,
+                input_fn=lambda _: next(cmds2),
+                output_fn=out2.append,
+                journal_dir=alt_journal,
+                db_path=absent_alt_db,
+            )
+
+        self.assertFalse(absent_alt_db.exists())
+        self.assertFalse(absent_alt_db.parent.exists())
+        self.assertTrue(any("bloqueadas" in line.lower() for line in out2))
+
+    def test_33_n91t1_f01_revoke_memory_applies_pending_invalidations_and_fails_closed(self) -> None:
+        """33 (N91T1-F01): `MemoryEngine.revoke_memory()` aplica invalidaciones N5 pendientes y falla cerrado ante incertidumbre N5."""
+        _editor, _tx_mgr, orch = self._build_editor_and_orchestrator()
+        cfg = self.workspace_dir / "t33.ini"
+        cfg.write_text("[ScalabilityGroups]\nsg.ShadowQuality=3\n", encoding="utf-8")
+        op1 = self._make_ini_op("op-1", cfg, "sg.ShadowQuality", "3", "1")
+        plan, app_hash, token = self._prepare_and_authorize(orch, "exec-n91-t33-rb", [op1])
+        orch.execute_approved_plan(plan, approval_hash=app_hash, authorization_token=token)
+
+        _, exec_mem_id = self._seed_valid_n8_db(execution_id="exec-n91-t33-rb", register_journal=self.journal_dir)
+        assert exec_mem_id is not None
+
+        eng = MemoryEngine(
+            store=ExperienceStore(db_path=self.db_path, auto_initialize=False),
+            n5_journal_dir=self.journal_dir,
+        )
+        user_mem_1 = eng.create_memory(
+            MemoryCreateInput(
+                category=MemoryCategory.PREFERENCE,
+                source=MemorySource.USER_EXPLICIT,
+                scope_type=MemoryScopeType.GLOBAL,
+                scope_key="global",
+                title="Preferencia revocable 1",
+                content="Usar tema oscuro en terminal.",
+            )
+        ).record.memory_id
+        user_mem_2 = eng.create_memory(
+            MemoryCreateInput(
+                category=MemoryCategory.PREFERENCE,
+                source=MemorySource.USER_EXPLICIT,
+                scope_type=MemoryScopeType.GLOBAL,
+                scope_key="global",
+                title="Preferencia protegida ante incertidumbre",
+                content="Conservar configuración de idioma.",
+            )
+        ).record.memory_id
+
+        # (a) Rollback real de `exec-n91-t33-rb`: al revocar `user_mem_1`, `revoke_memory()` debe
+        #     reconciliar primero las invalidaciones pendientes N5 y revocar también `exec_mem_id`.
+        orch.rollback_execution("exec-n91-t33-rb")
+        revoked_user = eng.revoke_memory(user_mem_1, reason="Prueba consistencia N91T1-F01")
+        self.assertEqual(revoked_user.status, MemoryStatus.REVOKED)
+        exec_rec_after = eng.store.get_memory(exec_mem_id)
+        self.assertIsNotNone(exec_rec_after)
+        assert exec_rec_after is not None
+        self.assertEqual(exec_rec_after.status, MemoryStatus.REVOKED)
+
+        # (b) Si el journal N5 entra en `RECOVERY_FAILED`, `revoke_memory()` debe fallar cerrado
+        #     con `MemoryPersistenceError` sin modificar `user_mem_2`.
+        self._create_persisted_recovery_failed_tx(execution_id="exec-n91-t33-fail")
+        with self.assertRaises(MemoryPersistenceError):
+            eng.revoke_memory(user_mem_2, reason="Debe fallar cerrado por N5 RECOVERY_FAILED")
+        protected_after = eng.store.get_memory(user_mem_2)
+        self.assertIsNotNone(protected_after)
+        assert protected_after is not None
+        self.assertEqual(protected_after.status, MemoryStatus.ACTIVE)
+
+    def test_34_n91t1_f01_private_mode_preserves_guarantees_without_accidental_persistence(self) -> None:
+        """34 (N91T1-F01): Modo privado (`/privado` y `--sin-historial`) conserva no-persistencia en DB ausente y reconciliación en DB preexistente."""
+        # (a) DB ausente en ruta personalizada: comandos privados + `/memoria` no crean DB ni directorios.
+        priv_absent_dir = self.run_root / "priv_absent_n8"
+        priv_absent_db = priv_absent_dir / "experiences.db"
+        prefs_file = self._write_sample_preferences_json(self.run_root / "prefs_t34.json")
+
+        bm = self._make_brain_manager()
+        outputs: list[str] = []
+        cmds = iter(
+            [
+                "/privado",
+                "/memoria olvidar mem-x",
+                "/memoria confirmar mem-x",
+                "/memoria corregir mem-x texto",
+                f'/memoria importar-preferencias "{prefs_file}"',
+                "/memoria listar",
+                "/privado --sin-historial",
+                "/memoria buscar secreto",
+                "/privado off",
+                "salir",
+            ]
+        )
+        with patch.dict(os.environ, {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.run_root)}):
+            jarvis_main.run_console_session(
+                bm,
+                enable_tts=False,
+                input_fn=lambda _: next(cmds),
+                output_fn=outputs.append,
+                journal_dir=self.journal_dir,
+                db_path=priv_absent_db,
+            )
+
+        self.assertFalse(priv_absent_dir.exists())
+        self.assertFalse(priv_absent_db.exists())
+        self.assertIsNone(bm.memory_engine)
+        joined = "\n".join(outputs)
+        self.assertIn("Modo Privado", joined)
+        self.assertIn("--sin-historial", joined)
+
+        # (b) DB preexistente + rollback N5 pendiente + `/privado --sin-historial`:
+        #     mantiene bloqueo de lectura/escritura y aplica reconciliación de seguridad N5 -> N8.
+        _editor, _tx_mgr, orch = self._build_editor_and_orchestrator()
+        cfg = self.workspace_dir / "t34_priv_rb.ini"
+        cfg.write_text("[ScalabilityGroups]\nsg.ShadowQuality=3\n", encoding="utf-8")
+        op1 = self._make_ini_op("op-1", cfg, "sg.ShadowQuality", "3", "1")
+        plan, app_hash, token = self._prepare_and_authorize(orch, "exec-n91-t34-rb", [op1])
+        orch.execute_approved_plan(plan, approval_hash=app_hash, authorization_token=token)
+        _, mem_id = self._seed_valid_n8_db(execution_id="exec-n91-t34-rb", register_journal=self.journal_dir)
+        assert mem_id is not None
+
+        bm_pre = self._make_brain_manager()
+        out_pre: list[str] = []
+        step_state = {"i": 0}
+
+        def _priv_script(_prompt: str) -> str:
+            step_state["i"] += 1
+            if step_state["i"] == 1:
+                return "/privado --sin-historial"
+            if step_state["i"] == 2:
+                orch.rollback_execution("exec-n91-t34-rb")
+                return "/memoria listar"
+            if step_state["i"] == 3:
+                return f"/memoria olvidar {mem_id}"
+            return "salir"
+
+        with patch.dict(os.environ, {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.run_root)}):
+            jarvis_main.run_console_session(
+                bm_pre,
+                enable_tts=False,
+                input_fn=_priv_script,
+                output_fn=out_pre.append,
+                journal_dir=self.journal_dir,
+                db_path=self.db_path,
+            )
+
+        self.assertTrue(any("--sin-historial" in line for line in out_pre))
+        self.assertTrue(any("Modo Privado" in line for line in out_pre))
+        reopened = ExperienceStore(db_path=self.db_path, auto_initialize=False)
+        rec_after = reopened.get_memory(mem_id)
+        self.assertIsNotNone(rec_after)
+        assert rec_after is not None
+        self.assertEqual(rec_after.status, MemoryStatus.REVOKED)
 
 
 if __name__ == "__main__":

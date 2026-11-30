@@ -341,7 +341,7 @@ Distribución aprobada de responsabilidades para el desarrollo y aseguramiento d
 ## 10. Estado Actual de N9.1 y Brechas Pendientes
 
 - **Subfase activa:** **N9.1 — Startup Recovery & Runtime Foundation** *(en curso; aún no cerrada)*.
-- **Avance verificado:** **Tarea 1 completada** (`src/runtime/readiness.py`, integración común TEXT/TTS/VOICE en `main.py`, guardas de mutación en `SkillManager`, `BrainManager` y `ExecutionSupervisor`, y 26 pruebas aisladas en `tests/test_runtime_readiness_n9_1.py`).
+- **Avance verificado:** **Tarea 1 implementada con remediación `N91T1-F01` aplicada (pendiente de reauditoría independiente)** (`src/runtime/readiness.py`, integración común TEXT/TTS/VOICE y guardas `/memoria` alineadas en `main.py`/`src/memory/console.py`, consistencia fail-closed en `MemoryEngine.revoke_memory()`, guardas de mutación en `SkillManager`, `BrainManager` y `ExecutionSupervisor`, y 34 pruebas aisladas en `tests/test_runtime_readiness_n9_1.py`).
 - **Pendiente para cerrar N9.1:** Tareas 2–4 (unificación de catálogos/esquemas `SkillManager`–`IntentRouter`–`TOOLS_SCHEMA`, `ApprovalChannel`, fachada `JarvisRuntime` y cobertura transversal completa).
 
 ### Puntos reales identificados para la revisión técnica previa a N9.1

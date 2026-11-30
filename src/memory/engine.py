@@ -794,6 +794,7 @@ class MemoryEngine:
     ) -> MemoryRecord:
         """Revoca lógicamente un recuerdo excluyéndolo de inmediato de FTS5 y recuperación."""
         self._assert_write_allowed()
+        self._ensure_pending_invalidations_applied_for_read()
         return self.store.revoke_memory(
             memory_id,
             reason=reason,

@@ -31,6 +31,22 @@ _POSITIVE_CONFIRMATIONS: frozenset[str] = frozenset(
     {"s", "si", "sí", "y", "yes", "confirmar", "confirmar purga", "aplicar"}
 )
 
+# Conjuntos canónicos de subcomandos de `/memoria` compartidos con `main.py`
+# para evitar divergencias entre las guardas de RuntimeReadiness y el despachador real.
+MEMORY_HELP_SUBCOMMANDS: frozenset[str] = frozenset({"ayuda", "help", "?"})
+MEMORY_READ_SUBCOMMANDS: frozenset[str] = frozenset({"buscar", "listar", "ver"})
+MEMORY_MUTATING_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "corregir",
+        "confirmar",
+        "olvidar",
+        "purgar",
+        "importar-preferencias",
+        "backup",
+        "restaurar",
+    }
+)
+
 
 class MemoryConsoleHandler:
     """
@@ -45,6 +61,7 @@ class MemoryConsoleHandler:
         conversation_memory: Any = None,
         skill_manager: Any = None,
         default_import_path: Optional[Path | str] = None,
+        db_path: Optional[Path | str] = None,
         on_private_mode_changed: Optional[Callable[[bool, bool], None]] = None,
         input_fn: Callable[[str], str] = input,
         output_fn: Callable[[str], None] = print,
@@ -54,6 +71,7 @@ class MemoryConsoleHandler:
         self._conversation_memory: Any = conversation_memory
         self._skill_manager: Any = skill_manager
         self._default_import_path: Optional[Path | str] = default_import_path
+        self._db_path: Optional[Path] = Path(db_path).resolve() if db_path is not None else None
         self._on_private_mode_changed: Optional[Callable[[bool, bool], None]] = on_private_mode_changed
         self._input_fn: Callable[[str], str] = input_fn
         self._output_fn: Callable[[str], None] = output_fn
@@ -157,7 +175,7 @@ class MemoryConsoleHandler:
         import stat
         from src.memory.store import _default_db_path
 
-        cand = _default_db_path()
+        cand = self._db_path if self._db_path is not None else _default_db_path()
         try:
             st = os.stat(str(cand))
         except FileNotFoundError:
@@ -390,7 +408,7 @@ class MemoryConsoleHandler:
         subcmd = tokens[0].lower()
         arg_str = tokens[1].strip() if len(tokens) > 1 else ""
 
-        if subcmd in {"ayuda", "help", "?"}:
+        if subcmd in MEMORY_HELP_SUBCOMMANDS:
             msg = self._help_text()
             active_out(f"JARVIS:\n{msg}")
             return msg
@@ -494,7 +512,7 @@ class MemoryConsoleHandler:
             msg = "[Advertencia] Lectura histórica bloqueada porque `/privado --sin-historial` está activo."
             active_out(f"JARVIS: {msg}")
             return msg
-        if self._is_private_active() and not self._has_existing_or_live_db():
+        if not self._has_existing_or_live_db():
             msg = f"No se encontraron recuerdos activos relevantes para '{query}'."
             active_out(f"JARVIS: {msg}")
             return msg
@@ -546,7 +564,7 @@ class MemoryConsoleHandler:
             msg = "[Advertencia] Lectura histórica bloqueada porque `/privado --sin-historial` está activo."
             active_out(f"JARVIS: {msg}")
             return msg
-        if self._is_private_active() and not self._has_existing_or_live_db():
+        if not self._has_existing_or_live_db():
             msg = "No hay recuerdos que coincidan con el filtro solicitado."
             active_out(f"JARVIS: {msg}")
             return msg
@@ -580,7 +598,7 @@ class MemoryConsoleHandler:
             msg = "[Advertencia] Lectura histórica bloqueada porque `/privado --sin-historial` está activo."
             active_out(f"JARVIS: {msg}")
             return msg
-        if self._is_private_active() and not self._has_existing_or_live_db():
+        if not self._has_existing_or_live_db():
             msg = f"[Error] No se encontró ningún recuerdo con ID '{mem_id}'."
             active_out(f"JARVIS: {msg}")
             return msg

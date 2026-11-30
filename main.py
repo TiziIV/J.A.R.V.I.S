@@ -36,11 +36,14 @@ from config.settings import (
 from src.brain.brain_manager import ENGINE_SELECTOR_PROMPT, BrainManager
 from src.brain.memory import ConversationMemory
 from src.runtime.readiness import (
+    N8InspectionStatus,
     RuntimeReadiness,
     StartupInspectionResult,
     SubsystemReadiness,
     evaluate_runtime_startup,
+    inspect_n8_db_file,
     is_mutable_skill_call,
+    resolve_runtime_n5_journal_dir,
     resolve_runtime_n8_db_path,
 )
 from src.session import ActiveSession, SessionEnd, normalize_text
@@ -106,7 +109,10 @@ def _speak_blocking(tts_instance: Any, text: str) -> None:
         time.sleep(0.04)
 
 
-def _resolve_existing_n8_db_path() -> Optional[Path]:
+def _resolve_existing_n8_db_path(
+    *,
+    db_path: Optional[Path | str] = None,
+) -> Optional[Path]:
     """
     Resuelve la ruta efectiva de la base de datos N8 sin crearla en disco.
     Usa `os.stat()` explícito (nunca `Path.exists()`) para distinguir ausencia real
@@ -118,7 +124,7 @@ def _resolve_existing_n8_db_path() -> Optional[Path]:
     if not settings.N8_ENABLED:
         return None
 
-    candidate = resolve_runtime_n8_db_path()
+    candidate = resolve_runtime_n8_db_path(db_path=db_path)
     if candidate is None:
         return None
 
@@ -185,33 +191,29 @@ def prepare_runtime_startup(
     )
 
 
-def _n5_rollback_execution_provider() -> Callable[[], Any]:
+def _n5_rollback_execution_provider(
+    *,
+    journal_dir: Optional[Path | str] = None,
+) -> Callable[[], Any]:
     """
     Construye un lector fail-closed del journal N5 sin iniciar recuperación ni usar `Path.exists()`
-    (remediación H-01/H-02).
+    (remediación H-01/H-02 y propagación de `journal_dir` explícito N91T1-F01).
     """
-    from config import settings
-
-    env_name = os.environ.get("JARVIS_ENV", "").strip().lower()
-    if env_name in {"test", "testing"}:
-        test_root_raw = os.environ.get("JARVIS_TEST_TEMP_ROOT", "").strip()
-        journal_dir = (Path(test_root_raw).resolve() / "transactions") if test_root_raw else None
-    else:
-        journal_dir = Path(settings.TRANSACTION_JOURNAL_DIR).resolve()
+    resolved_journal_dir = resolve_runtime_n5_journal_dir(journal_dir=journal_dir)
 
     def read_journal_assessment() -> Any:
-        if journal_dir is None:
+        if resolved_journal_dir is None:
             return ()
         from src.brain.transaction_manager import (
             TransactionJournal,
             inspect_journal_directory_status,
         )
 
-        status = inspect_journal_directory_status(journal_dir)
+        status = inspect_journal_directory_status(resolved_journal_dir)
         if status == "absent":
             return ()
         return TransactionJournal(
-            journal_dir, create_dirs=False
+            resolved_journal_dir, create_dirs=False
         ).assess_reconciliation_state()
 
     return read_journal_assessment
@@ -220,19 +222,40 @@ def _n5_rollback_execution_provider() -> Callable[[], Any]:
 def _ensure_engine_n5_and_privacy_wired(
     engine: Any,
     brain_manager: BrainManager,
+    *,
+    journal_dir: Optional[Path | str] = None,
 ) -> Any:
-    """Garantiza que cualquier `MemoryEngine` existente tenga proveedor N5 y privacidad vigente."""
+    """Garantiza que cualquier `MemoryEngine` existente tenga proveedor N5, ruta N5 y privacidad vigente."""
     conv_mem = getattr(brain_manager, "memory", None)
+    priv_now = bool(conv_mem is not None and getattr(conv_mem, "is_private_mode", False) is True)
     if conv_mem is not None and hasattr(engine, "set_private_mode"):
-        priv_now = bool(getattr(conv_mem, "is_private_mode", False) is True)
         if priv_now:
             allow_hist_now = getattr(conv_mem, "private_allow_history", True) is not False
             engine.set_private_mode(enabled=True, allow_history=allow_hist_now)
+
+    resolved_jdir = (
+        resolve_runtime_n5_journal_dir(journal_dir=journal_dir)
+        if journal_dir is not None
+        else None
+    )
+    if resolved_jdir is not None and hasattr(engine, "register_n5_journal_dir"):
+        readiness = getattr(brain_manager, "runtime_readiness", None)
+        can_persist_meta = (
+            not priv_now
+            and (readiness is None or bool(getattr(readiness, "allow_n8_writes", False)))
+        )
+        try:
+            engine.register_n5_journal_dir(resolved_jdir, persist_metadata=can_persist_meta)
+        except Exception as reg_err:
+            logger.warning("Aviso registrando directorio N5 en MemoryEngine: %s", reg_err)
+
     if (
         hasattr(engine, "set_n5_rollback_execution_provider")
         and not getattr(engine, "has_n5_rollback_provider", True)
     ):
-        engine.set_n5_rollback_execution_provider(_n5_rollback_execution_provider())
+        engine.set_n5_rollback_execution_provider(
+            _n5_rollback_execution_provider(journal_dir=resolved_jdir)
+        )
     return engine
 
 
@@ -240,6 +263,8 @@ def attach_existing_memory_engine(
     brain_manager: BrainManager,
     *,
     memory_engine: Optional[Any] = None,
+    db_path: Optional[Path | str] = None,
+    journal_dir: Optional[Path | str] = None,
 ) -> Optional[Any]:
     """
     Conecta perezosamente una única instancia de `MemoryEngine` a `brain_manager` cuando
@@ -251,25 +276,36 @@ def attach_existing_memory_engine(
     - Reutiliza cualquier instancia ya existente en `memory_engine` o `brain_manager.memory_engine`.
     - Nunca crea `experiences.db` ni directorios de memoria solo por arrancar J.A.R.V.I.S.
     - Aplica el estado de privacidad actual de `brain_manager.memory` y verifica proveedor N5.
+    - Propaga `db_path` y `journal_dir` explícitos sin caer a rutas predeterminadas.
     - No importa ningún módulo de audio, STT, TTS ni GPU.
     """
     readiness = getattr(brain_manager, "runtime_readiness", None)
-    if readiness is not None and getattr(readiness, "n8_status", None) == SubsystemReadiness.BLOCKED:
+    if readiness is not None and getattr(readiness, "n8_status", None) in {
+        SubsystemReadiness.BLOCKED,
+        SubsystemReadiness.DEGRADED,
+    }:
         return None
+
+    effective_jdir = journal_dir
+    if effective_jdir is None and readiness is not None:
+        effective_jdir = getattr(getattr(readiness, "n5", None), "journal_dir", None)
+    effective_db = db_path
+    if effective_db is None and readiness is not None:
+        effective_db = getattr(getattr(readiness, "n8", None), "db_path", None)
 
     existing = memory_engine or getattr(brain_manager, "memory_engine", None)
     if existing is not None:
-        _ensure_engine_n5_and_privacy_wired(existing, brain_manager)
+        _ensure_engine_n5_and_privacy_wired(existing, brain_manager, journal_dir=effective_jdir)
         if getattr(brain_manager, "memory_engine", None) is None:
             brain_manager.memory_engine = existing
         return existing
 
     try:
-        db_path = _resolve_existing_n8_db_path()
+        resolved_existing_db = _resolve_existing_n8_db_path(db_path=effective_db)
     except Exception as probe_err:
         logger.error("Inspección de DB N8 bloqueada (fail-closed): %s", probe_err)
         return None
-    if db_path is None:
+    if resolved_existing_db is None:
         return None
 
     from src.memory.engine import MemoryEngine
@@ -283,7 +319,8 @@ def attach_existing_memory_engine(
         else (conv_mem is None or getattr(conv_mem, "private_allow_history", True) is not False)
     )
 
-    store = ExperienceStore(db_path=db_path, auto_initialize=False)
+    resolved_jdir = resolve_runtime_n5_journal_dir(journal_dir=effective_jdir)
+    store = ExperienceStore(db_path=resolved_existing_db, auto_initialize=False)
     engine = MemoryEngine(
         store=store,
         is_private_mode_fn=(
@@ -296,9 +333,10 @@ def attach_existing_memory_engine(
             if conv_mem is not None
             else None
         ),
+        n5_journal_dir=resolved_jdir,
     )
     engine.set_private_mode(enabled=priv_now, allow_history=allow_hist_now)
-    _ensure_engine_n5_and_privacy_wired(engine, brain_manager)
+    _ensure_engine_n5_and_privacy_wired(engine, brain_manager, journal_dir=resolved_jdir)
     brain_manager.memory_engine = engine
     return engine
 
@@ -352,11 +390,22 @@ def run_console_session(
     context_console_handler: Any = None
     memory_engine_instance: Any = (
         None
-        if active_readiness.n8_status == SubsystemReadiness.BLOCKED
+        if active_readiness.n8_status in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}
         else (memory_engine or getattr(brain_manager, "memory_engine", None))
     )
     memory_console_handler: Any = memory_handler
     memory_capture_instance: Any = memory_capture_service
+
+    # Rutas efectivas de la sesión sincronizadas con RuntimeReadiness para evitar
+    # cualquier divergencia entre la inspección de arranque y la creación perezosa.
+    effective_journal_dir: Optional[Path] = resolve_runtime_n5_journal_dir(
+        journal_dir=journal_dir or active_readiness.n5.journal_dir,
+        orchestrator=chain_orchestrator,
+    )
+    effective_db_path: Optional[Path] = resolve_runtime_n8_db_path(
+        db_path=db_path or active_readiness.n8.db_path,
+        memory_engine=memory_engine_instance,
+    )
 
     def _is_private_mode_active() -> bool:
         conv_priv = (
@@ -387,10 +436,29 @@ def run_console_session(
         if memory_engine_instance is None:
             existing_attached = getattr(brain_manager, "memory_engine", None)
             if existing_attached is not None:
-                _ensure_engine_n5_and_privacy_wired(existing_attached, brain_manager)
+                _ensure_engine_n5_and_privacy_wired(
+                    existing_attached,
+                    brain_manager,
+                    journal_dir=effective_journal_dir,
+                )
                 memory_engine_instance = existing_attached
             else:
                 from src.memory.engine import MemoryEngine
+                from src.memory.models import MemoryPersistenceError, MemoryPrivateModeError
+                from src.memory.store import ExperienceStore
+
+                if active_readiness.n8_status in {
+                    SubsystemReadiness.BLOCKED,
+                    SubsystemReadiness.DEGRADED,
+                }:
+                    raise MemoryPersistenceError(
+                        active_readiness.n8_block_reason()
+                        or "Memoria a largo plazo N8 bloqueada por RuntimeReadiness."
+                    )
+
+                # Distinguimos explícitamente archivo ausente (`None`) de inaccesibilidad o error E/S
+                # (`MemoryPersistenceError`, que nunca se oculta ni se convierte en ausencia).
+                existing_db_on_disk = _resolve_existing_n8_db_path(db_path=effective_db_path)
 
                 conv_mem = brain_manager.memory
                 priv_now = bool(conv_mem is not None and getattr(conv_mem, "is_private_mode", False) is True)
@@ -399,7 +467,41 @@ def run_console_session(
                     if not priv_now
                     else (conv_mem is None or getattr(conv_mem, "private_allow_history", True) is not False)
                 )
+
+                if existing_db_on_disk is not None:
+                    # DB preexistente: validar estructura en solo lectura antes de adjuntar sin recrear.
+                    probe_status, probe_error = inspect_n8_db_file(existing_db_on_disk)
+                    if probe_status != N8InspectionStatus.VALID_DB:
+                        raise MemoryPersistenceError(
+                            probe_error
+                            or f"Base de datos N8 no utilizable ({probe_status.value})."
+                        )
+                    store = ExperienceStore(db_path=existing_db_on_disk, auto_initialize=False)
+                else:
+                    # DB ausente: prohibido inicializar `ExperienceStore(auto_initialize=True)` si
+                    # RuntimeReadiness o el modo privado no autorizan escrituras N8.
+                    if (
+                        not active_readiness.allow_mutable_operations
+                        or not active_readiness.allow_n8_writes
+                    ):
+                        reason = (
+                            active_readiness.mutation_block_reason()
+                            or active_readiness.n8_block_reason()
+                            or "Operaciones de escritura N8 bloqueadas por RuntimeReadiness (allow_n8_writes=False)."
+                        )
+                        raise MemoryPersistenceError(reason)
+                    if priv_now or _is_private_mode_active():
+                        raise MemoryPrivateModeError(
+                            "Operación de escritura bloqueada en memoria N8 porque el modo privado está activo."
+                        )
+                    if effective_db_path is None:
+                        raise MemoryPersistenceError(
+                            "No se pudo resolver una ruta segura para inicializar la base de datos N8."
+                        )
+                    store = ExperienceStore(db_path=effective_db_path, auto_initialize=True)
+
                 memory_engine_instance = MemoryEngine(
+                    store=store,
                     is_private_mode_fn=(
                         (lambda: getattr(conv_mem, "is_private_mode", False) is True)
                         if conv_mem is not None
@@ -410,8 +512,14 @@ def run_console_session(
                         if conv_mem is not None
                         else None
                     ),
+                    n5_journal_dir=effective_journal_dir,
                 )
                 memory_engine_instance.set_private_mode(enabled=priv_now, allow_history=allow_hist_now)
+                _ensure_engine_n5_and_privacy_wired(
+                    memory_engine_instance,
+                    brain_manager,
+                    journal_dir=effective_journal_dir,
+                )
                 brain_manager.memory_engine = memory_engine_instance
         elif getattr(brain_manager, "memory_engine", None) is None:
             brain_manager.memory_engine = memory_engine_instance
@@ -424,6 +532,8 @@ def run_console_session(
         resolved = attach_existing_memory_engine(
             brain_manager,
             memory_engine=memory_engine_instance,
+            db_path=effective_db_path,
+            journal_dir=effective_journal_dir,
         )
         if resolved is not None:
             memory_engine_instance = resolved
@@ -452,7 +562,7 @@ def run_console_session(
         if memory_capture_instance is not None:
             return memory_capture_instance
         if (
-            active_readiness.n8_status == SubsystemReadiness.BLOCKED
+            active_readiness.n8_status in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}
             or not active_readiness.allow_mutable_operations
         ):
             return None
@@ -464,11 +574,15 @@ def run_console_session(
         # En cambio, si `experiences.db` YA existe, la adjuntamos sin crear archivos nuevos para
         # que las invalidaciones obligatorias de seguridad N5/N8 sigan funcionando.
         try:
-            existing_db_path = _resolve_existing_n8_db_path()
+            existing_db_path = _resolve_existing_n8_db_path(db_path=effective_db_path)
         except Exception as probe_err:
             logger.error("No se puede adjuntar captura N8 por error de DB (fail-closed): %s", probe_err)
             return None
-        if _is_private_mode_active() and memory_engine_instance is None and existing_db_path is None:
+        if (
+            (_is_private_mode_active() or not active_readiness.allow_n8_writes)
+            and memory_engine_instance is None
+            and existing_db_path is None
+        ):
             return None
 
         should_attach = bool(
@@ -482,7 +596,7 @@ def run_console_session(
 
         target_engine = (
             _resolve_existing_memory_engine()
-            if (_is_private_mode_active() and memory_engine_instance is None)
+            if ((_is_private_mode_active() or not active_readiness.allow_n8_writes) and memory_engine_instance is None)
             else _ensure_memory_engine()
         )
         if target_engine is None:
@@ -504,6 +618,7 @@ def run_console_session(
                 memory_engine_factory=_ensure_memory_engine,
                 conversation_memory=brain_manager.memory,
                 skill_manager=getattr(brain_manager, "skill_manager", None),
+                db_path=effective_db_path,
                 on_private_mode_changed=_on_private_mode_changed,
                 input_fn=input_fn,
                 output_fn=output_fn,
@@ -540,6 +655,7 @@ def run_console_session(
                 file_editor=fe,
                 brain_manager=brain_manager,
                 skill_manager=sm,
+                journal_dir=effective_journal_dir,
                 memory_capture_service=_ensure_memory_capture_service(),
             )
             if hasattr(chain_orchestrator, "recover_pending_transactions"):
@@ -880,19 +996,100 @@ def run_console_session(
                 or lowered.startswith("/incognito ")
             ):
                 if lowered == "/memoria" or lowered.startswith("/memoria "):
+                    from src.memory.console import (
+                        MEMORY_HELP_SUBCOMMANDS,
+                        MEMORY_MUTATING_SUBCOMMANDS,
+                        MEMORY_READ_SUBCOMMANDS,
+                    )
+
                     mem_rest = text[len("/memoria") :].strip()
                     mem_sub = mem_rest.split(maxsplit=1)[0].lower() if mem_rest else ""
-                    is_mem_help = (not mem_sub) or (mem_sub in {"ayuda", "help", "?"})
-                    if not is_mem_help and active_readiness.n8_status == SubsystemReadiness.BLOCKED:
-                        output_fn(f"JARVIS: {active_readiness.n8_block_reason()}")
-                        continue
-                    if (
-                        not is_mem_help
-                        and not active_readiness.allow_mutable_operations
-                        and mem_sub in {"guardar", "actualizar", "revocar", "purgar", "importar", "backup", "restaurar", "reconciliar"}
-                    ):
-                        output_fn(f"JARVIS: {active_readiness.mutation_block_reason()}")
-                        continue
+                    is_mem_help = (not mem_sub) or (mem_sub in MEMORY_HELP_SUBCOMMANDS)
+                    if not is_mem_help:
+                        # 1) Subcomandos mutantes: exigir explícitamente allow_mutable_operations
+                        #    y allow_n8_writes antes de instanciar MemoryHandler/MemoryEngine/Store.
+                        if mem_sub in MEMORY_MUTATING_SUBCOMMANDS:
+                            if not active_readiness.allow_mutable_operations:
+                                output_fn(f"JARVIS: {active_readiness.mutation_block_reason()}")
+                                continue
+                            if active_readiness.n8_status in {
+                                SubsystemReadiness.BLOCKED,
+                                SubsystemReadiness.DEGRADED,
+                            }:
+                                output_fn(f"JARVIS: {active_readiness.n8_block_reason()}")
+                                continue
+                            if not active_readiness.allow_n8_writes:
+                                reason = (
+                                    active_readiness.mutation_block_reason()
+                                    or active_readiness.n8_block_reason()
+                                    or "[Bloqueado - Modo Privado] Operación de escritura bloqueada en memoria N8 por RuntimeReadiness (allow_n8_writes=False)."
+                                )
+                                output_fn(f"JARVIS: {reason}")
+                                continue
+                        # 2) Subcomandos de lectura: respetar allow_n8_reads y nunca crear experiences.db.
+                        elif mem_sub in MEMORY_READ_SUBCOMMANDS:
+                            if active_readiness.n8_status in {
+                                SubsystemReadiness.BLOCKED,
+                                SubsystemReadiness.DEGRADED,
+                            }:
+                                output_fn(f"JARVIS: {active_readiness.n8_block_reason()}")
+                                continue
+                            if not active_readiness.allow_history or (
+                                _is_private_mode_active() and not _allow_history_in_private()
+                            ):
+                                existing_priv_engine = _resolve_existing_memory_engine()
+                                if existing_priv_engine is not None and hasattr(
+                                    existing_priv_engine,
+                                    "_ensure_pending_invalidations_applied_for_read",
+                                ):
+                                    try:
+                                        existing_priv_engine._ensure_pending_invalidations_applied_for_read()
+                                    except Exception as rec_err:
+                                        output_fn(f"JARVIS: [Error] {rec_err}")
+                                        continue
+                                output_fn(
+                                    "JARVIS: [Advertencia] Lectura histórica bloqueada porque `/privado --sin-historial` está activo."
+                                )
+                                continue
+                            if not active_readiness.allow_n8_reads:
+                                try:
+                                    existing_for_read = _resolve_existing_n8_db_path(
+                                        db_path=effective_db_path
+                                    )
+                                except Exception as probe_err:
+                                    output_fn(f"JARVIS: [Error] {probe_err}")
+                                    continue
+                                if memory_engine_instance is None and existing_for_read is None:
+                                    output_fn(
+                                        "JARVIS: Memoria a largo plazo N8 sin base de datos inicializada "
+                                        "(allow_n8_reads=False); no se creó `experiences.db`."
+                                    )
+                                    continue
+                        # 3) Subcomandos desconocidos: rechazo conservador antes de crear motor o DB.
+                        else:
+                            if active_readiness.n8_status in {
+                                SubsystemReadiness.BLOCKED,
+                                SubsystemReadiness.DEGRADED,
+                            }:
+                                output_fn(f"JARVIS: {active_readiness.n8_block_reason()}")
+                                continue
+                            if (
+                                not active_readiness.allow_mutable_operations
+                                or not active_readiness.allow_n8_writes
+                            ):
+                                block_msg = (
+                                    active_readiness.mutation_block_reason()
+                                    or active_readiness.n8_block_reason()
+                                    or "Operación sobre memoria N8 bloqueada por RuntimeReadiness."
+                                )
+                                output_fn(
+                                    f"JARVIS: [Error] Subcomando '/memoria {mem_sub}' desconocido y rechazado de forma conservadora. {block_msg}"
+                                )
+                                continue
+                            output_fn(
+                                f"JARVIS: [Error] Subcomando '/memoria {mem_sub}' desconocido. Use `/memoria ayuda`."
+                            )
+                            continue
                 mem_handler = _ensure_memory_handler()
                 mem_reply = mem_handler.handle_command(text, input_fn=input_fn, output_fn=output_fn)
                 if tts_active and tts_engine is not None and mem_reply and not _is_private_mode_active():
@@ -905,7 +1102,7 @@ def run_console_session(
             # 5. Procesamiento del turno mediante BrainManager (selector -> skills locales -> LLM)
             # Remediación F-09: conectar perezosamente MemoryEngine si `experiences.db` ya existe
             # en disco (sin crearla nunca si no existe y respetando el estado privado y RuntimeReadiness).
-            if active_readiness.n8_status != SubsystemReadiness.BLOCKED:
+            if active_readiness.n8_status not in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}:
                 _resolve_existing_memory_engine()
             turn_result = brain_manager.process_turn(text, voice_mode=tts_active)
 
@@ -1004,8 +1201,14 @@ def run_voice_session(
     stt = SpeechToText()
     tts = TextToSpeech()
     sfx = SoundFX(enabled=SFX_ENABLED)
-    if active_readiness.n8_status != SubsystemReadiness.BLOCKED:
-        attach_existing_memory_engine(brain_manager)
+    voice_effective_db = db_path or active_readiness.n8.db_path
+    voice_effective_jdir = journal_dir or active_readiness.n5.journal_dir
+    if active_readiness.n8_status not in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}:
+        attach_existing_memory_engine(
+            brain_manager,
+            db_path=voice_effective_db,
+            journal_dir=voice_effective_jdir,
+        )
 
     # System Tray reactivo con callback de limpieza de memoria
     def on_tray_clear_memory() -> None:
@@ -1054,8 +1257,12 @@ def run_voice_session(
         Procesa una orden hablada dentro de la sesión activa usando BrainManager
         (selector de motor -> habilidades locales -> deliberación/motores con fallback).
         """
-        if active_readiness.n8_status != SubsystemReadiness.BLOCKED:
-            attach_existing_memory_engine(brain_manager)
+        if active_readiness.n8_status not in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}:
+            attach_existing_memory_engine(
+                brain_manager,
+                db_path=voice_effective_db,
+                journal_dir=voice_effective_jdir,
+            )
         result = brain_manager.process_turn(user_transcript, voice_mode=True, sfx=sfx)
         if result.fallback_info:
             print(f"[Fallback] {result.fallback_info}")
