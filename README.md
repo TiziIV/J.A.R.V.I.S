@@ -20,11 +20,11 @@ El núcleo cognitivo coordina múltiples motores locales y en la nube bajo una i
 
 | Fase / Capa | Estado | Resumen de implementación y validación |
 | :--- | :--- | :--- |
-| **Core Voz, VAD, TTS y System Tray** (`v3.0.0`) | **Completada** | Wake Word en CPU (`openwakeword`), captura mono 16 kHz con VAD adaptativo, STT GPU (`faster-whisper`), TTS (`edge-tts` + Circuit Breaker a `System.Speech`) y bandeja del sistema (`pystray`). |
+| **Core Voz, VAD, TTS y System Tray** (`v3.0.0`) | **Implementada (validación física parcial)** | Wake Word en CPU (`openwakeword`), captura mono 16 kHz con VAD adaptativo, STT GPU (`faster-whisper`), TTS (`edge-tts` + Circuit Breaker a `System.Speech`) y bandeja del sistema (`pystray`). Reproducción TTS verificada vía fallback local `System.Speech`; el ciclo físico completo de micrófono, wake word, STT y conversación sigue pendiente de validación física (`--voice` cubierto con mocks). |
 | **Multi-Brain, Exportación Documental y Extracción Web** (`v5.1.0`) | **Completada** | `BrainManager`, `DocumentExportSkill` (con validación anti-reparse/TOCTOU) y `WebExtractionSkill` (defensa SSRF, DNS rebinding y sobre de aislamiento de contenido externo). |
 | **N5 — Gobernanza Transaccional y Ejecución Segura** (`v5.2.0`) | **Cerrada y Auditada** | `TransactionManager` WAL-First encadenado por SHA-256, `PolicyEngine`, `ChainOrchestrator`, `FileEditorSkill`, tokens de aprobación interactiva de un solo uso y aislamiento determinista de memoria (`JARVIS_ENV=test`). Documentado en [docs/audits/INDEPENDENT_SECURITY_AUDIT_N5_FINAL.md](docs/audits/INDEPENDENT_SECURITY_AUDIT_N5_FINAL.md). |
 | **N6 — Autonomous Goal & Planning Engine** | **Cerrada y Verificada** | Comprensión de objetivos (`GoalUnderstandingEngine`), descomposición y validación DAG (`GoalPlanningEngine`), selector de riesgos (`GoalSkillSelector`), supervisión con timeouts/reintentos/replanificación (`ExecutionSupervisor`) y persistencia aislada (`GoalStore`). Documentado en [docs/N6_AUTONOMOUS_GOAL_ENGINE.md](docs/N6_AUTONOMOUS_GOAL_ENGINE.md). |
-| **N7 — Context Awareness Engine** | **Remediada y en verificación final** | Observación estructurada y estrictamente de **solo lectura** del entorno Windows, integrada opcionalmente con N6; remediaciones M1/M2 y B1–B4 en validación, documentadas en [docs/N7_CONTEXT_AWARENESS_ENGINE.md](docs/N7_CONTEXT_AWARENESS_ENGINE.md). |
+| **N7 — Context Awareness Engine** (`v5.3.0`) | **Cerrada y Auditada** | Observación estructurada y estrictamente de **solo lectura** del entorno Windows, integrada opcionalmente con N6; remediaciones F1–F6, M1/M2 y B1–B4 cerradas en `62c54be` (`v5.3.0`), documentadas en [docs/N7_CONTEXT_AWARENESS_ENGINE.md](docs/N7_CONTEXT_AWARENESS_ENGINE.md). |
 | **N8 — Memoria de Largo Plazo y Aprendizaje por Experiencia (N8.1 + N8.2 + N8.3)** (`v5.5.0`) | **Cerrada y Aprobada** | Almacén SQLite independiente (`data/experiences.db`, WAL + FTS5 + respaldo SQL v2), captura verificada N5/N6 (`ExperienceCaptureService`), reconciliación fail-closed ante rollbacks N5, aislamiento consultivo N6 (`EphemeralGoalStore` + fronteras estructurales), `MemorySnapshotGuard` pre-dispatch y remediación verificada H-01 a H-07 en `ed6f025` (auditoría independiente Argon: APROBADA; `--voice` validado con mocks). Documentado en [docs/N8_LONG_TERM_MEMORY.md](docs/N8_LONG_TERM_MEMORY.md). |
 
 ---
@@ -184,7 +184,7 @@ $env:JARVIS_ENV="test"; .\venv\Scripts\python.exe -m unittest discover -s tests 
 ```text
 jarvis-core/
 ├── config/
-│   ├── settings.py                  # Configuración central, raíces autorizadas y parámetros N5/N6/N7
+│   ├── settings.py                  # Configuración central, raíces autorizadas y parámetros N5/N6/N7/N8
 │   ├── prompts.py                   # Identidad y prompt maestro compartido
 │   ├── tools_schema.py              # Esquemas JSON para herramientas
 │   └── wake_config.py               # Umbrales de detección Wake Word
@@ -192,6 +192,7 @@ jarvis-core/
 │   ├── audio/                       # Captura VAD (recorder.py), STT (stt.py), TTS (tts.py), Wake Word
 │   ├── brain/                       # Multi-Brain, ChainOrchestrator (N5), TransactionManager (N5), GoalEngine (N6)
 │   ├── context/                     # N7 Context Awareness Engine (models, policy, providers, engine, console)
+│   ├── memory/                      # N8 Long-Term Memory & Experience (SQLite v2, FTS5, snapshot_guard, capture)
 │   ├── tools/                       # SkillManager y registro de herramientas
 │   ├── ui/                          # Interfaz en bandeja del sistema (tray.py)
 │   └── utils/                       # Logger UTF-8 y GitSafetyGuard (git_guard.py)
@@ -199,9 +200,11 @@ jarvis-core/
 ├── docs/
 │   ├── N6_AUTONOMOUS_GOAL_ENGINE.md # Especificación y arquitectura de N6
 │   ├── N7_CONTEXT_AWARENESS_ENGINE.md # Especificación, seguridad y configuración de N7
+│   ├── N8_LONG_TERM_MEMORY.md       # Especificación, contratos v2, privacidad y cierre de N8
+│   ├── ROADMAP_MASTER.md            # Roadmap maestro oficial N9–N15, principios y criterios
 │   └── audits/
 │       └── INDEPENDENT_SECURITY_AUDIT_N5_FINAL.md # Auditoría de cierre de N5
-├── tests/                           # Suite global automatizada (591 tests)
+├── tests/                           # Suite global automatizada (666 tests reportados al cierre v5.5.0)
 ├── AGENTS.md                        # Reglas obligatorias de desarrollo y arquitectura
 ├── ARCHITECTURE.md                  # Diagramas y arquitectura base del proyecto
 ├── CONTEXT.md                       # Bitácora técnica evolutiva del proyecto
@@ -212,12 +215,24 @@ jarvis-core/
 
 ## 🗺️ 10. Roadmap
 
-- [x] **Fases 1–9 (`v3.0.0`):** Pipeline de voz local (Wake Word, VAD, Whisper CUDA, Streaming TTS, System Tray, empaquetado).
+### Núcleo existente (CERRADO en `v5.5.0`)
+- [x] **Fases 1–9 (`v3.0.0`):** Pipeline de voz local (Wake Word, VAD, Whisper CUDA, Streaming TTS, System Tray, empaquetado; validación física actual confirmada en TTS `System.Speech` y pendiente en ciclo completo de micrófono/STT).
 - [x] **Multi-Brain + Skills Documentales/Web (`v5.1.0`):** Enrutamiento cognitivo multi-proveedor, exportación documental segura y extracción web aislada.
 - [x] **Fase N5 (`v5.2.0`):** Gobernanza transaccional WAL-First, `PolicyEngine`, `ChainOrchestrator`, aprobación interactiva y aislamiento de memoria.
 - [x] **Fase N6:** `Autonomous Goal & Planning Engine` (`/goal` y `/plan`) con validación DAG y supervisión de ejecución.
-- [x] **Fase N7:** `Context Awareness Engine` (`/contexto`) en solo lectura e integración con N6, con remediación de seguridad F1–F6 verificada.
+- [x] **Fase N7 (`v5.3.0`):** `Context Awareness Engine` (`/contexto`) en solo lectura e integración con N6, con remediaciones F1–F6, M1/M2 y B1–B4 cerradas en `62c54be`.
 - [x] **Fase N8 (`v5.5.0` — N8.1 + N8.2 + N8.3 Cerrada):** Memoria de largo plazo SQLite v2, captura verificada N5/N6, reconciliación fail-closed y aislamiento consultivo aprobados sobre `ed6f025`.
+
+### Horizonte planificado (N9 – N15)
+> Referencia oficial y detallada: [docs/ROADMAP_MASTER.md](docs/ROADMAP_MASTER.md) *(la lista siguiente representa funcionalidad planificada, todavía no implementada)*.
+
+- [ ] **Fase N9 — Runtime Integration & Autonomous Execution** *(Próxima fase; inicia por **N9.1 — Startup Recovery & Runtime Foundation**, todavía no iniciada y sujeta a revisión técnica previa del repositorio)*.
+- [ ] **Fase N10 — Desktop Interface & Multimodal Experience** *(Widget compacto flotante, centro de control, chat y experiencia de voz híbrida)*.
+- [ ] **Fase N11 — Persistent Autonomy & Background Automation** *(Colas persistentes, scheduler, observadores y reanudación con revalidación N5)*.
+- [ ] **Fase N12 — External Integrations, APIs & MCP** *(Investigación web estructurada, MCP Bridge e integraciones productivas gobernadas)*.
+- [ ] **Fase N13 — Advanced Windows & Application Automation** *(Automatización gobernada de ventanas, flujos, programación, juegos permitidos y hardware GTX 1660)*.
+- [ ] **Fase N14 — Semantic Memory & Cognitive Evolution** *(Embeddings y recuperación híbrida ampliando N8 sin sustituir sus garantías)*.
+- [ ] **Fase N15 — Product Stabilization & Release** *(Instalador, actualizaciones, rendimiento, seguridad y validación final de producto)*.
 
 ---
 

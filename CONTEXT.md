@@ -1505,3 +1505,35 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
     - Integridad de `data/` intacta (`file_editor_audit.jsonl` y `memory_store.json` sin alteraciones; sin `data/experiences.db`, `data/goals/` ni `data/backups/`).
 - **Limitación pendiente documentada:** la ruta `--voice` fue validada mediante mocks/dobles de prueba y requiere validación manual con micrófono y altavoces físicos reales.
 - **Publicación Git:** se registra este cierre documental en `main` tras crear `v5.5.0` sobre `ed6f025f5e0c1ed215d42fff83b8b15554cdfe15` y publicar commit y tag en `origin`.
+
+---
+
+## Formalización del Roadmap Maestro de PROYECTO J.A.R.V.I.S. — v1.0 (N9–N15) (2026-11-29)
+
+### 1. Estado Consolidado del Proyecto
+
+- **Última versión formalizada (tag):** `v5.5.0` (commit aprobado `ed6f025f5e0c1ed215d42fff83b8b15554cdfe15`; último cierre documental previo en `39c66a0`).
+- **Fases N5–N8 cerradas (no se reabren sin evidencia concreta de regresión):**
+  - **N5** (gobernanza, autorización y ejecución segura — `v5.2.0`): **CERRADA**.
+  - **N6** (objetivos, planificación y supervisión): **CERRADA**.
+  - **N7** (contexto del sistema Windows — `v5.3.0`): **CERRADA**.
+  - **N8.1, N8.2 y N8.3** (memoria de largo plazo y experiencias — `v5.5.0`): **CERRADAS** (N8.3 cerrada formalmente en `v5.5.0`).
+- **Roadmap maestro formalizado:** incorporado en [`docs/ROADMAP_MASTER.md`](docs/ROADMAP_MASTER.md) con horizonte **N9–N15**, reflejando las decisiones funcionales aprobadas (interfaz híbrida, autorizaciones texto/voz con consola como canal inicial, voz híbrida, motores híbridos Multi-Brain, autonomía por objetivos y prioridad equilibrada), los 12 principios arquitectónicos obligatorios, restricciones de hardware (NVIDIA GTX 1660 6 GB VRAM, 24 GB RAM, Windows, Python 3.12), criterios generales de cierre y estrategia de agentes.
+- **Estado real de capacidades físicas de voz:** hasta la fecha solo se verificó reproducción TTS mediante el fallback local `System.Speech`; el ciclo físico completo de micrófono, wake word, STT y conversación en vivo permanece pendiente de validación física (las pruebas previas de `--voice` usaron mocks/dobles).
+- **Nota sobre encabezados históricos:** los apartados iniciales de este archivo (`Objetivo`, `Hito Actual: Tag 3`, `Roadmap — Tag 3 (v3.0.0)`) se conservan como registro histórico cronológico; la referencia vigente de evolución desde `v5.5.0` reside en `docs/ROADMAP_MASTER.md`.
+
+### 2. Próximo Hito Planificado
+
+- **Próximo hito:** **N9.1 — Startup Recovery & Runtime Foundation** *(todavía no iniciado ni implementado)*.
+- **Requisito previo obligatorio:** antes de implementar N9.1 debe ejecutarse una **revisión técnica del repositorio** (tarea posterior y separada) para contrastar los contratos vigentes del código (`BrainManager`, `IntentRouter`/`SkillManager`, `TOOLS_SCHEMA`, `ChainOrchestrator`, `GoalEngine`, `ContextAwarenessEngine`, `MemoryEngine` y `main.py`) frente al diseño del runtime unificado N9.
+
+### 3. Alcance Documental y Verificaciones Ejecutadas en esta Iteración
+
+- **Archivos creados/actualizados:**
+  - `docs/ROADMAP_MASTER.md` (nuevo documento maestro oficial del roadmap N9–N15).
+  - `CONTEXT.md` (registro de consolidación N5–N8, formalización de roadmap v1.0 y próximo hito N9.1 pendiente).
+  - `README.md` (alineación de estado cerrado de N7/N5–N8, aclaración sobre validación física de voz y referencia breve al roadmap maestro en `docs/ROADMAP_MASTER.md`).
+  - `prompts_history.txt` (prompt completo registrado; permanece ignorado por Git).
+- **Restricciones cumplidas:** tarea exclusivamente documental; **no** se modificó código Python, configuración de runtime, `AGENTS.md`, `data/`, dependencias ni tags anteriores, ni se crearon `data/experiences.db` o `data/goals/`.
+- **Pruebas de implementación:** **no ejecutadas** en esta iteración (exclusivamente documental; no se corrieron suites que pudieran escribir datos o innecesarias para cambios puramente documentales).
+- **Comprobaciones ejecutadas:** verificación manual de consistencia entre `README.md`, `CONTEXT.md`, `docs/ROADMAP_MASTER.md` y documentación N5–N8; `git diff --check`; auditoría de seguridad con `GitSafetyGuard` (`find_tracked_sensitive_files() == []`, escaneo de secretos limpio, staging específico de archivos documentales).
