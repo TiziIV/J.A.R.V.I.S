@@ -251,6 +251,40 @@ class BrainManager:
         # Rastrea si el modo privado de `memory_engine` fue propagado desde `ConversationMemory`
         # para poder liberarlo al salir de `/privado` sin latch unidireccional (remediación F-05).
         self._synced_engine_private_from_memory: bool = False
+        # Instantánea inmutable de disponibilidad del runtime (N9.1 — RuntimeReadiness).
+        self._runtime_readiness: Optional[Any] = None
+
+    @property
+    def runtime_readiness(self) -> Optional[Any]:
+        """Devuelve la instantánea vigente de `RuntimeReadiness` (si el runtime ya la evaluó)."""
+        return self._runtime_readiness
+
+    def set_runtime_readiness(self, readiness: Optional[Any]) -> None:
+        """Asocia la instantánea de disponibilidad del runtime al coordinador Multi-Brain."""
+        self._runtime_readiness = readiness
+
+    def _check_mutable_allowed(self) -> tuple[bool, Optional[str]]:
+        """
+        Verifica si las operaciones mutables están habilitadas según `RuntimeReadiness`.
+        Si aún no fue adjuntada ninguna instantánea (tests unitarios aislados), conserva compatibilidad.
+        """
+        readiness = self._runtime_readiness
+        if readiness is None:
+            return True, None
+        if getattr(readiness, "allow_mutable_operations", True):
+            return True, None
+        reason_fn = getattr(readiness, "mutation_block_reason", None)
+        reason = reason_fn() if callable(reason_fn) else None
+        return False, reason or "Operaciones mutables bloqueadas porque N5 se encuentra en estado BLOCKED."
+
+    def _is_n8_blocked_by_readiness(self) -> bool:
+        """Indica si el arranque marcó N8 como BLOCKED (DB corrupta/inaccesible o incertidumbre N5)."""
+        readiness = self._runtime_readiness
+        if readiness is None:
+            return False
+        n8_status = getattr(readiness, "n8_status", None)
+        status_val = getattr(n8_status, "value", str(n8_status or ""))
+        return status_val == "BLOCKED"
 
     # ------------------------------------------------------------------
     # Propiedades de acceso diferido a los motores
@@ -1188,6 +1222,19 @@ class BrainManager:
             return text, "GPT", confirmed_model, note
 
         if mode == "CODEX":
+            # Protección fail-closed N9.1: cuando N5 está BLOCKED se bloquean tareas de Codex
+            # que intentarían escribir en el repositorio (`workspace-write`), manteniendo solo lectura.
+            mutable_ok, block_reason = self._check_mutable_allowed()
+            if not mutable_ok:
+                from src.brain.codex_client import classify_codex_task
+
+                cls_codex = classify_codex_task(prompt)
+                if cls_codex.task_type == "coding" or cls_codex.sandbox == "workspace-write" or cls_codex.authorized_write:
+                    raise BrainError(
+                        provider="Codex",
+                        kind=BrainErrorKind.INVALID_REQUEST,
+                        user_message=block_reason or "Edición en repositorio vía Codex bloqueada por estado N5 BLOCKED.",
+                    )
             brain_x = self.codex_brain
             text = _invoke_provider_fn(
                 brain_x.generate_response,
@@ -1347,6 +1394,35 @@ class BrainManager:
                 else:
                     tool_name = str(local_decision.get("tool_name") or "")
                     params = local_decision.get("parameters") or {}
+                    mutable_ok, block_reason = self._check_mutable_allowed()
+                    if not mutable_ok:
+                        from src.runtime.readiness import is_mutable_skill_call
+
+                        skill_inst = (
+                            self.skill_manager.skills.get(tool_name)
+                            if hasattr(self.skill_manager, "skills")
+                            else None
+                        )
+                        if is_mutable_skill_call(tool_name, params, skill_inst):
+                            blocked_msg = (
+                                block_reason
+                                or f"Operación mutable '{tool_name}' bloqueada porque N5 está en estado BLOCKED."
+                            )
+                            if self.memory is not None:
+                                self.memory.add_message("assistant", blocked_msg)
+                            return TurnResult(
+                                response=blocked_msg,
+                                global_mode=self.global_mode,
+                                effective_mode=self.effective_mode,
+                                final_provider="Skill Local",
+                                effective_model=None,
+                                selection_source="RUNTIME_READINESS_BLOCK",
+                                selection_reason="Bloqueo fail-closed de skill mutable por N5 BLOCKED.",
+                                skill_name=tool_name,
+                                skill_class=skill_class,
+                                diagnostic_line=diag,
+                                is_error=True,
+                            )
                     if sfx is not None and hasattr(sfx, "confirm"):
                         try:
                             sfx.confirm()
@@ -1406,7 +1482,10 @@ class BrainManager:
         request_id = f"turn-{uuid.uuid4().hex[:12]}"
         turn_guard: Optional[MemorySnapshotGuard] = None
         turn_snapshot: Optional[MemorySnapshot] = None
-        if self.memory_engine is not None and allow_history:
+        if self._is_n8_blocked_by_readiness():
+            self.last_n8_guard_status = SnapshotValidationStatus.FAILED_ENGINE_UNAVAILABLE.value
+            self.last_n8_validation_reason = "n8_readiness_blocked"
+        elif self.memory_engine is not None and allow_history:
             try:
                 from src.memory.models import MemoryRetrievalTarget
 

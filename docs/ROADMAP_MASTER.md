@@ -6,7 +6,7 @@
 >
 > **Horizonte:** **N9 – N15** (sobre el núcleo cerrado **N5 – N8**).
 >
-> **Próximo hito:** **N9.1 — Startup Recovery & Runtime Foundation** *(todavía no iniciada; requiere revisión técnica previa del repositorio en tarea separada)*.
+> **Próximo hito / fase activa:** **N9.1 — Startup Recovery & Runtime Foundation** *(en curso: Tarea 1 `RuntimeReadiness` y Startup Recovery N5 → N8 completada; Tareas 2–4 pendientes)*.
 
 ---
 
@@ -159,20 +159,16 @@ flowchart TD
 ## 6. Roadmap Oficial Planificado (N9 – N15)
 
 > [!IMPORTANT]
-> Todo lo descrito en esta sección corresponde a **funcionalidad planificada**. Ninguna de las subfases N9–N15 ha sido implementada todavía.
+> La mayor parte de esta sección corresponde a **funcionalidad planificada**. Únicamente **N9.1 — Tarea 1** (`RuntimeReadiness` y Startup Recovery N5 → N8) fue implementada; **N9.1 sigue en curso** (Tareas 2–4 pendientes) y las subfases **N9.2–N15** no han sido iniciadas.
 
-### N9 — Runtime Integration & Autonomous Execution *(Planificada — Próxima fase)*
+### N9 — Runtime Integration & Autonomous Execution *(En curso — N9.1 Tarea 1 completada; N9.1 aún incompleta)*
 
 - **Objetivo:** integrar `BrainManager`, **N5**, **N6**, **N7** y **N8** en un runtime unificado capaz de operar de extremo a extremo desde lenguaje natural sin eludir las fronteras de seguridad de cada capa.
-- **Dependencias:** N5, N6, N7 y N8 cerradas (`v5.5.0`) + revisión técnica previa del repositorio antes de iniciar **N9.1**.
+- **Dependencias:** N5, N6, N7 y N8 cerradas (`v5.5.0`) + auditoría técnica previa completada antes de iniciar **N9.1**.
 - **Subfases:**
-  1. **N9.1 — Startup Recovery & Runtime Foundation** *(Próximo hito; no iniciado)*
-     - Recuperación de transacciones **N5** al inicio del runtime.
-     - Reconciliación **N8** al arranque y antes de exponer estado consultivo cuando corresponda.
-     - Sincronización entre `IntentRouter` y `SkillManager` (y alineación de sus catálogos/esquemas).
-     - Contratos unificados de ejecución entre runtime, habilidades, objetivos y transacciones.
-     - Abstracción de canales de autorización (texto como canal inicial, preparando la integración segura futura de voz y UI sin degradar N5).
-     - Protección transversal de privacidad (`/privado`, `--sin-historial`) y recuperación ante fallos.
+  1. **N9.1 — Startup Recovery & Runtime Foundation** *(En curso: Tarea 1 completada; Tareas 2–4 pendientes)*
+     - **Tarea 1 (completada):** capa `src/runtime/readiness.py` (`RuntimeReadiness`), inspección y recuperación **N5** al arranque (incluyendo `RECOVERY_FAILED` persistido tras reinicios), inspección de solo lectura y reconciliación **N5 → N8** sin crear `experiences.db` ni directorios en instalaciones limpias, integración común en TEXT/TTS/VOICE preservando carga perezosa y bloqueo fail-closed de mutaciones cuando N5 está `BLOCKED`.
+     - **Pendiente en N9.1 (Tareas 2–4):** sincronización unificada entre `IntentRouter`, `SkillManager` y `TOOLS_SCHEMA`; contratos unificados de ejecución; abstracción `ApprovalChannel` (texto como canal inicial); fachada `JarvisRuntime` y validación integral de cierre de N9.1.
   2. **N9.2 — Natural Language Integration**
      - Clasificación de intenciones unificada entre respuesta conversacional, skill determinista y objetivo complejo.
      - Integración del flujo en lenguaje natural con **N6** (interpretación y planificación) y **N7** (contexto de solo lectura bajo demanda).
@@ -342,10 +338,11 @@ Distribución aprobada de responsabilidades para el desarrollo y aseguramiento d
 
 ---
 
-## 10. Próximo Hito y Brechas Conocidas Pre-N9.1
+## 10. Estado Actual de N9.1 y Brechas Pendientes
 
-- **Próximo hito oficial:** **N9.1 — Startup Recovery & Runtime Foundation** *(actualmente pendiente y todavía no iniciado)*.
-- **Prerequisito obligatorio antes de implementar N9.1:** ejecutar una **revisión técnica del repositorio** (en una tarea posterior y separada) para contrastar los contratos actuales del código con el diseño unificado del runtime N9.
+- **Subfase activa:** **N9.1 — Startup Recovery & Runtime Foundation** *(en curso; aún no cerrada)*.
+- **Avance verificado:** **Tarea 1 completada** (`src/runtime/readiness.py`, integración común TEXT/TTS/VOICE en `main.py`, guardas de mutación en `SkillManager`, `BrainManager` y `ExecutionSupervisor`, y 26 pruebas aisladas en `tests/test_runtime_readiness_n9_1.py`).
+- **Pendiente para cerrar N9.1:** Tareas 2–4 (unificación de catálogos/esquemas `SkillManager`–`IntentRouter`–`TOOLS_SCHEMA`, `ApprovalChannel`, fachada `JarvisRuntime` y cobertura transversal completa).
 
 ### Puntos reales identificados para la revisión técnica previa a N9.1
 Durante la inspección documental previa a este roadmap se observaron desalineaciones reales en el estado `v5.5.0` que refuerzan la necesidad de esa revisión técnica antes de codificar N9.1:

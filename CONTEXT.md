@@ -1537,3 +1537,62 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
 - **Restricciones cumplidas:** tarea exclusivamente documental; **no** se modificó código Python, configuración de runtime, `AGENTS.md`, `data/`, dependencias ni tags anteriores, ni se crearon `data/experiences.db` o `data/goals/`.
 - **Pruebas de implementación:** **no ejecutadas** en esta iteración (exclusivamente documental; no se corrieron suites que pudieran escribir datos o innecesarias para cambios puramente documentales).
 - **Comprobaciones ejecutadas:** verificación manual de consistencia entre `README.md`, `CONTEXT.md`, `docs/ROADMAP_MASTER.md` y documentación N5–N8; `git diff --check`; auditoría de seguridad con `GitSafetyGuard` (`find_tracked_sensitive_files() == []`, escaneo de secretos limpio, staging específico de archivos documentales).
+
+---
+
+## Fase N9.1 / Tarea 1 — `RuntimeReadiness` y Startup Recovery N5 -> N8 (2026-11-30)
+
+**Estado:** **Tarea 1 de N9.1 completada y verificada**. La subfase **N9.1 sigue en curso** (pendientes Tarea 2: unificación de `ToolRegistry`/`SkillRegistry` y `TOOLS_SCHEMA`; Tarea 3: `ApprovalChannel`; Tarea 4: fachada `JarvisRuntime` y pruebas transversales). **No se creó tag de versión** (se mantiene `v5.5.0` como última versión etiquetada).
+
+### 1. Arquitectura y Contratos Incorporados
+
+- Prompt completo registrado en `prompts_history.txt` (archivo local excluido de Git).
+- **Paquete nuevo `src/runtime/` (`src/runtime/__init__.py`, `src/runtime/readiness.py`):**
+  - Contratos inmutables (`frozen=True`): `SubsystemReadiness` (`READY`, `READY_CLEAN`, `DEGRADED`, `BLOCKED`), `N5InspectionStatus`, `N8InspectionStatus`, `N5ReadinessReport`, `N8ReadinessReport`, `RuntimeReadiness` y `StartupInspectionResult`.
+  - Separación explícita de 4 capacidades independientes en `RuntimeReadiness`:
+    1. `allow_readonly_conversation` (conversación y diagnóstico en solo lectura siempre disponibles).
+    2. `allow_mutable_operations` (solo `True` si `n5.status in {READY, READY_CLEAN}`).
+    3. `allow_n8_reads` (`True` solo si `n8.status == READY` y `allow_history == True`).
+    4. `allow_n8_writes` (`True` solo si `n8.status in {READY, READY_CLEAN}`, `not private_mode` y `allow_mutable_operations`).
+  - **Inspección y recuperación N5 (`inspect_and_recover_n5`):**
+    - Usa `inspect_journal_directory_status()` (`os.stat()` explícito, nunca `Path.exists()`) para distinguir ausencia (`ABSENT_CLEAN`), permiso denegado (`INACCESSIBLE`) y error de E/S (`IO_ERROR`).
+    - En instalaciones limpias (directorio ausente o vacío) **no crea** `data/transactions/`, `locks/` ni archivos de journal.
+    - Detecta **`RECOVERY_FAILED` persistido tras reinicios**, corrupción de journal y estados ambiguos mediante `TransactionJournal(..., create_dirs=False).assess_reconciliation_state()`, sin modificar los módulos cerrados `src/brain/transaction_manager.py` ni `src/brain/chain_orchestrator.py`.
+    - Ejecuta recuperación automática únicamente cuando existen transacciones pendientes en estados recuperables y vuelve a evaluar el estado en disco antes de declarar `READY`.
+  - **Inspección y reconciliación N8 (`inspect_n8_db_file`, `inspect_and_reconcile_n8`):**
+    - Usa `os.stat()` + validación de cabecera SQLite 3 (16 bytes) + conexión estrictamente en modo solo lectura (`?mode=ro`) verificando `PRAGMA quick_check`, `PRAGMA user_version >= 1` y las 4 tablas base N8 (`memories`, `memory_revisions`, `memory_audit`, `store_metadata`).
+    - Nunca crea `experiences.db` cuando no existe (`ABSENT_CLEAN`), nunca borra ni recrea una DB corrupta (`CORRUPT_DB`) y nunca trata `PermissionError`/`OSError` como ausencia.
+    - Cuando `experiences.db` existe y es válida, adjunta una **única instancia** de `MemoryEngine` (`auto_initialize=False`) y ejecuta reconciliación de seguridad N5 -> N8 (incluyendo modo privado sobre DB preexistente).
+    - Un fallo propio de N8 bloquea únicamente N8 (`BLOCKED`) sin degradar N5 cuando N5 está sano; por el contrario, N5 `BLOCKED` fuerza N8 fail-closed (`BLOCKED_BY_N5_UNCERTAINTY`) si existe DB.
+  - **Clasificación conservadora (`is_mutable_skill_call`):** lista blanca estricta de solo lectura (`system_time`, `system_info`, `web_search`, `web_extraction`, `clipboard_manager(leer)`, `file_editor(discover|read)`); cualquier otra skill se clasifica como mutable por defecto.
+
+### 2. Integración del Runtime y Bloqueo Efectivo de Mutaciones
+
+- **`main.py`:**
+  - Punto común `prepare_runtime_startup()` ejecutado en `main()`, `run_console_session()` (TEXT y TTS) y `run_voice_session()` (VOICE) preservando la carga perezosa (sin importar audio/Whisper/CUDA/N6/N7/LLM al iniciar en TEXT).
+  - `_resolve_existing_n8_db_path()` actualizado a `os.stat()` explícito; `attach_existing_memory_engine()` respeta `RuntimeReadiness` (no reintenta abrir una DB N8 `BLOCKED`).
+  - Cuando N5 está `BLOCKED`: bloquea inmediatamente `/optimizar`, `/rollback` y subcomandos mutantes de `/memoria`, propaga `mutable_allowed_fn` a `GoalConsoleHandler`, deshabilita `_ensure_memory_capture_service()` y mantiene operativos `/contexto`, `/privado` y conversación/skills de solo lectura.
+  - Cuando N8 está `BLOCKED`: bloquea subcomandos operativos de `/memoria` (preservando `/memoria ayuda` y `/privado`) y omite consultas N8 sin interrumpir el chat ni tocar el archivo dañado.
+  - `_ensure_orchestrator()` deja de silenciar excepciones de recuperación y falla cerrado.
+- **`src/tools/skill_manager.py`:** agrega guarda opcional `set_mutation_guard()` evaluada antes de ejecutar cualquier skill en `execute_skill()` y `execute_skill_with_envelope()`.
+- **`src/brain/brain_manager.py`:** agrega `runtime_readiness` / `set_runtime_readiness()`; bloquea skills locales mutables y tareas `Codex` con `workspace-write` cuando N5 está `BLOCKED` (manteniendo skills/Codex de solo lectura), y omite recuperación N8 cuando N8 está `BLOCKED`.
+- **`src/brain/goal_supervisor.py`, `src/brain/goal_engine.py`, `src/brain/goal_console.py`:** propagan el hook opcional `mutable_allowed_fn` (con respaldo en `brain_manager.runtime_readiness`) bloqueando en `ExecutionSupervisor` (`GoalPolicyViolationError`) subtareas sensibles, mutantes de archivos o delegadas a `ChainOrchestrator` cuando N5 está `BLOCKED`.
+- **`src/memory/console.py`:** actualiza `_has_existing_or_live_db()` a `os.stat()` explícito (fail-closed ante `PermissionError`/`OSError`).
+- **Suite nueva `tests/test_runtime_readiness_n9_1.py`:** 26 pruebas aisladas en `temp/jarvis_test_isolated/` cubriendo N5 (01–10), N8 (11–18) e integración TEXT/TTS/VOICE/privado (19–26).
+
+### 3. Verificaciones Realmente Ejecutadas
+
+- **Compilación estática (`py_compile`):** los 9 módulos de producción nuevos/modificados y `tests/test_runtime_readiness_n9_1.py` -> **OK (código 0)**.
+- **Suite específica N9.1 (`$env:JARVIS_ENV="test"; .\venv\Scripts\python.exe -B -m unittest tests.test_runtime_readiness_n9_1 -v`):** **26/26 OK en 14.003 s** (pruebas unitarias, integración real SQLite/WAL/subproceso TEXT limpio, y dobles/mocks para permisos OS, TTS y ruta VOICE).
+- **Suites de regresión dirigidas N5–N8 + Multi-Brain (13 suites: `test_transaction_recovery`, `test_file_editor_and_chain`, `test_goal_engine`, `test_context_awareness_n7`, `test_memory_n8_persistence`, `test_memory_n8_lifecycle`, `test_memory_n8_v2_persistence`, `test_memory_n8_capture_and_rollback`, `test_memory_n8_consultative_n6`, `test_memory_n8_snapshot_guard`, `test_memory_n8_audit_remediation`, `test_brain_deliberation`, `test_memory_isolation`):** **289/289 OK en 252.080 s**.
+- **Suite global aislada (`$env:JARVIS_ENV="test"; .\venv\Scripts\python.exe -B -m unittest discover -s tests -p "test_*.py" -q`):** **692/692 OK en 303.895 s** (0 fallos, 0 errores).
+- **Integridad de `data/` real (antes y después de todas las pruebas):**
+  - `data/file_editor_audit.jsonl`: **283.090 bytes**, SHA-256 `a556adf1e3446dc23ebdd544e873b9623803d772fc273595b59dac27badda139` (intacto).
+  - `data/memory_store.json`: **1.218 bytes**, SHA-256 `83640eaadff5e33feb9126f6eebb9f7960f924f01bb3a1968468014223341222` (intacto).
+  - Sin creación de `data/experiences.db`, `data/goals/` ni `data/transactions/`.
+
+### 4. Limitaciones y Fronteras Pendientes
+
+- **Llamadas programáticas directas fuera del runtime:** esta Tarea 1 no modifica `TransactionManager` ni `ChainOrchestrator` (módulos cerrados N5); por tanto, una invocación directa por código Python a `ChainOrchestrator` o `FileEditorSkill` que eluda `main.py`, `BrainManager`, `SkillManager` y `GoalEngine` no pasa automáticamente por `RuntimeReadiness` hasta incorporar la fachada `JarvisRuntime` y contratos unificados en las Tareas 2–4 de N9.1.
+- **Hardware físico de voz:** no se ejecutó validación física con micrófono, wake word, STT ni altavoces reales (la ruta VOICE se probó con mocks/dobles).
+- **Pendiente para continuar N9.1:** Tarea 2 (registro unificado de herramientas / alineación `SkillManager`–`IntentRouter`–`TOOLS_SCHEMA`), Tarea 3 (`ApprovalChannel` desacoplado) y Tarea 4 (fachada `JarvisRuntime` e integración transversal).

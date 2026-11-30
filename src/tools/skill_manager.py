@@ -1,4 +1,5 @@
 import traceback
+from typing import Callable, Optional
 from skills.base_skill import BaseSkill
 from skills.file_editor_skill import FileEditorSkill
 from skills.document_export_skill import DocumentExportSkill
@@ -28,6 +29,8 @@ class SkillManager:
         # Diccionario interno para almacenar las instancias de las skills indexadas por su nombre
         self.skills: dict[str, BaseSkill] = {}
         self._private_mode: bool = False
+        # Guarda opcional de disponibilidad del runtime (N9.1): bloquea skills mutables si N5 está BLOCKED.
+        self._mutation_guard: Optional[Callable[[str, dict, BaseSkill], tuple[bool, Optional[str]]]] = None
 
         # Registramos las habilidades del sistema por defecto
         self._register_default_skills()
@@ -42,6 +45,36 @@ class SkillManager:
     def set_private_mode(self, enabled: bool) -> None:
         """Habilita o deshabilita el filtrado estricto de logs y trazas durante modo privado."""
         self._private_mode = bool(enabled)
+
+    def set_mutation_guard(
+        self,
+        guard: Optional[Callable[[str, dict, BaseSkill], tuple[bool, Optional[str]]]],
+    ) -> None:
+        """
+        Registra o limpia una guarda de seguridad previa a la ejecución de cada skill.
+        Debe retornar `(permitido, motivo_opcional)` para aplicar bloqueo fail-closed de mutaciones.
+        """
+        self._mutation_guard = guard
+
+    def _evaluate_mutation_guard(
+        self,
+        skill_name: str,
+        exec_args: dict,
+        skill_instance: BaseSkill,
+    ) -> Optional[str]:
+        """Evalúa la guarda de mutaciones del runtime; retorna mensaje de error si está bloqueada."""
+        if self._mutation_guard is None:
+            return None
+        try:
+            allowed, reason = self._mutation_guard(skill_name, exec_args, skill_instance)
+        except Exception as exc:
+            return (
+                f"Error: Bloqueo preventivo (fail-closed) al verificar disponibilidad del runtime "
+                f"para '{skill_name}': {type(exc).__name__}"
+            )
+        if not allowed:
+            return f"Error: {reason or f'La habilidad mutable {skill_name!r} está bloqueada por seguridad del runtime.'}"
+        return None
 
     def register_skill(self, skill: BaseSkill) -> None:
         """
@@ -141,6 +174,10 @@ class SkillManager:
             exec_args.update(params)
         exec_args.update(kwargs)
 
+        guard_error = self._evaluate_mutation_guard(skill_name, exec_args, skill_instance)
+        if guard_error is not None:
+            return guard_error
+
         try:
             if self._private_mode:
                 print(f"[SkillManager] Ejecutando skill: '{skill_name}' (argumentos omitidos por modo privado)")
@@ -188,6 +225,10 @@ class SkillManager:
         if isinstance(params, dict):
             exec_args.update(params)
         exec_args.update(kwargs)
+
+        guard_error = self._evaluate_mutation_guard(skill_name, exec_args, skill_instance)
+        if guard_error is not None:
+            return guard_error, None
 
         try:
             if self._private_mode:

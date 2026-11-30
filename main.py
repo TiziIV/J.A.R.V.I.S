@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -34,6 +35,14 @@ from config.settings import (
 )
 from src.brain.brain_manager import ENGINE_SELECTOR_PROMPT, BrainManager
 from src.brain.memory import ConversationMemory
+from src.runtime.readiness import (
+    RuntimeReadiness,
+    StartupInspectionResult,
+    SubsystemReadiness,
+    evaluate_runtime_startup,
+    is_mutable_skill_call,
+    resolve_runtime_n8_db_path,
+)
 from src.session import ActiveSession, SessionEnd, normalize_text
 from src.tools.skill_manager import SkillManager
 from src.utils.logger import logger
@@ -97,40 +106,83 @@ def _speak_blocking(tts_instance: Any, text: str) -> None:
         time.sleep(0.04)
 
 
-def _resolve_existing_n8_db_path() -> Optional[Any]:
+def _resolve_existing_n8_db_path() -> Optional[Path]:
     """
     Resuelve la ruta efectiva de la base de datos N8 sin crearla en disco.
-    Respeta el aislamiento de pruebas (`JARVIS_ENV=test`) y `settings.EXPERIENCES_DB_PATH`.
+    Usa `os.stat()` explícito (nunca `Path.exists()`) para distinguir ausencia real
+    (`FileNotFoundError`) de permisos denegados o errores de E/S (fail-closed).
     """
-    from pathlib import Path
     from config import settings
+    from src.memory.models import MemoryPersistenceError
 
     if not settings.N8_ENABLED:
         return None
 
-    env_mode = os.environ.get("JARVIS_ENV", "").strip().lower()
-    configured_path = Path(settings.EXPERIENCES_DB_PATH)
-    if env_mode in {"test", "testing"}:
-        sandbox_root = (Path(settings.BASE_DIR) / "temp" / "jarvis_test_isolated").resolve()
-        try:
-            configured_resolved = configured_path.resolve()
-            configured_resolved.relative_to(sandbox_root)
-            candidate = configured_resolved
-        except (OSError, ValueError):
-            custom_root = os.environ.get("JARVIS_TEST_TEMP_ROOT", "").strip()
-            target_root = sandbox_root
-            if custom_root:
-                try:
-                    cand_root = Path(custom_root).resolve()
-                    cand_root.relative_to(sandbox_root)
-                    target_root = cand_root
-                except (OSError, ValueError):
-                    target_root = sandbox_root
-            candidate = target_root / "experiences.db"
-    else:
-        candidate = configured_path
+    candidate = resolve_runtime_n8_db_path()
+    if candidate is None:
+        return None
 
-    return candidate if candidate.exists() and candidate.is_file() else None
+    try:
+        st = os.stat(str(candidate))
+    except FileNotFoundError:
+        return None
+    except PermissionError as exc:
+        raise MemoryPersistenceError(
+            f"Permiso denegado al inspeccionar la base de datos N8 '{candidate.name}': {exc}"
+        ) from exc
+    except OSError as exc:
+        raise MemoryPersistenceError(
+            f"Error de E/S al inspeccionar la base de datos N8 '{candidate.name}': {exc}"
+        ) from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        raise MemoryPersistenceError(
+            f"La ruta N8 '{candidate.name}' existe pero no es un archivo regular válido."
+        )
+    return candidate
+
+
+def _bind_readiness_guards(brain_manager: BrainManager, readiness: RuntimeReadiness) -> None:
+    """Conecta `RuntimeReadiness` en `BrainManager` y la guarda fail-closed en `SkillManager`."""
+    if hasattr(brain_manager, "set_runtime_readiness"):
+        brain_manager.set_runtime_readiness(readiness)
+    skill_mgr = getattr(brain_manager, "skill_manager", None)
+    if skill_mgr is not None and hasattr(skill_mgr, "set_mutation_guard"):
+        def _mutation_guard(skill_name: str, params: dict[str, Any], skill_inst: Any) -> tuple[bool, Optional[str]]:
+            if not readiness.allow_mutable_operations and is_mutable_skill_call(skill_name, params, skill_inst):
+                return False, readiness.mutation_block_reason()
+            return True, None
+
+        skill_mgr.set_mutation_guard(_mutation_guard)
+
+
+def prepare_runtime_startup(
+    brain_manager: BrainManager,
+    *,
+    input_mode: str = "TEXT",
+    orchestrator: Optional[Any] = None,
+    memory_engine: Optional[Any] = None,
+    journal_dir: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+) -> StartupInspectionResult:
+    """
+    Punto común de inspección y recuperación de arranque compartido por los modos
+    TEXT, TTS y VOICE (N9.1 — Tarea 1).
+
+    Garantías:
+    - Inspecciona y recupera N5 sin crear directorios ni locks en instalaciones limpias.
+    - Detecta `RECOVERY_FAILED` persistido, corrupción de journal, inaccesibilidad y estados ambiguos.
+    - Inspecciona N8 sin crear `experiences.db` si no existe y reconcilia N5 -> N8 cuando aplica.
+    - No importa módulos de audio, Whisper, CUDA, N6, N7 ni clientes LLM.
+    """
+    return evaluate_runtime_startup(
+        input_mode=input_mode,
+        brain_manager=brain_manager,
+        orchestrator=orchestrator,
+        memory_engine=memory_engine,
+        journal_dir=journal_dir,
+        db_path=db_path,
+    )
 
 
 def _n5_rollback_execution_provider() -> Callable[[], Any]:
@@ -194,11 +246,17 @@ def attach_existing_memory_engine(
     `settings.N8_ENABLED` está activo y `experiences.db` ya existe en disco (remediación F-09/H-02).
 
     Garantías:
+    - Respeta `RuntimeReadiness`: si N8 está `BLOCKED` (DB corrupta, inaccesible o incertidumbre N5),
+      no intenta reabrir ni recrear la base de datos (fail-closed).
     - Reutiliza cualquier instancia ya existente en `memory_engine` o `brain_manager.memory_engine`.
     - Nunca crea `experiences.db` ni directorios de memoria solo por arrancar J.A.R.V.I.S.
     - Aplica el estado de privacidad actual de `brain_manager.memory` y verifica proveedor N5.
     - No importa ningún módulo de audio, STT, TTS ni GPU.
     """
+    readiness = getattr(brain_manager, "runtime_readiness", None)
+    if readiness is not None and getattr(readiness, "n8_status", None) == SubsystemReadiness.BLOCKED:
+        return None
+
     existing = memory_engine or getattr(brain_manager, "memory_engine", None)
     if existing is not None:
         _ensure_engine_n5_and_privacy_wired(existing, brain_manager)
@@ -206,7 +264,11 @@ def attach_existing_memory_engine(
             brain_manager.memory_engine = existing
         return existing
 
-    db_path = _resolve_existing_n8_db_path()
+    try:
+        db_path = _resolve_existing_n8_db_path()
+    except Exception as probe_err:
+        logger.error("Inspección de DB N8 bloqueada (fail-closed): %s", probe_err)
+        return None
     if db_path is None:
         return None
 
@@ -221,7 +283,7 @@ def attach_existing_memory_engine(
         else (conv_mem is None or getattr(conv_mem, "private_allow_history", True) is not False)
     )
 
-    store = ExperienceStore(db_path=db_path)
+    store = ExperienceStore(db_path=db_path, auto_initialize=False)
     engine = MemoryEngine(
         store=store,
         is_private_mode_fn=(
@@ -236,6 +298,7 @@ def attach_existing_memory_engine(
         ),
     )
     engine.set_private_mode(enabled=priv_now, allow_history=allow_hist_now)
+    _ensure_engine_n5_and_privacy_wired(engine, brain_manager)
     brain_manager.memory_engine = engine
     return engine
 
@@ -251,6 +314,9 @@ def run_console_session(
     memory_engine: Optional[Any] = None,
     memory_handler: Optional[Any] = None,
     memory_capture_service: Optional[Any] = None,
+    runtime_readiness: Optional[RuntimeReadiness] = None,
+    journal_dir: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
 ) -> None:
     """
     Ejecuta el bucle interactivo por consola (modo texto o texto + TTS).
@@ -262,11 +328,33 @@ def run_console_session(
     """
     tts_active: bool = bool(enable_tts)
     tts_engine: Any = None
+    if runtime_readiness is None:
+        startup_res = prepare_runtime_startup(
+            brain_manager,
+            input_mode="TTS" if tts_active else "TEXT",
+            orchestrator=orchestrator,
+            memory_engine=memory_engine,
+            journal_dir=journal_dir,
+            db_path=db_path,
+        )
+        active_readiness: RuntimeReadiness = startup_res.readiness
+        if orchestrator is None and startup_res.orchestrator is not None:
+            orchestrator = startup_res.orchestrator
+        if memory_engine is None and startup_res.memory_engine is not None:
+            memory_engine = startup_res.memory_engine
+    else:
+        active_readiness = runtime_readiness
+        _bind_readiness_guards(brain_manager, active_readiness)
+
     chain_orchestrator: Any = orchestrator
     goal_console_handler: Any = None
     context_engine_instance: Any = None
     context_console_handler: Any = None
-    memory_engine_instance: Any = memory_engine or getattr(brain_manager, "memory_engine", None)
+    memory_engine_instance: Any = (
+        None
+        if active_readiness.n8_status == SubsystemReadiness.BLOCKED
+        else (memory_engine or getattr(brain_manager, "memory_engine", None))
+    )
     memory_console_handler: Any = memory_handler
     memory_capture_instance: Any = memory_capture_service
 
@@ -363,6 +451,11 @@ def run_console_session(
         nonlocal memory_capture_instance
         if memory_capture_instance is not None:
             return memory_capture_instance
+        if (
+            active_readiness.n8_status == SubsystemReadiness.BLOCKED
+            or not active_readiness.allow_mutable_operations
+        ):
+            return None
         from config import settings
 
         # Remediación H-07: durante el modo privado, la captura automática está bloqueada por
@@ -370,7 +463,11 @@ def run_console_session(
         # no debemos crear la base SQLite en disco solo por ejecutar `/plan ejecutar` en privado.
         # En cambio, si `experiences.db` YA existe, la adjuntamos sin crear archivos nuevos para
         # que las invalidaciones obligatorias de seguridad N5/N8 sigan funcionando.
-        existing_db_path = _resolve_existing_n8_db_path()
+        try:
+            existing_db_path = _resolve_existing_n8_db_path()
+        except Exception as probe_err:
+            logger.error("No se puede adjuntar captura N8 por error de DB (fail-closed): %s", probe_err)
+            return None
         if _is_private_mode_active() and memory_engine_instance is None and existing_db_path is None:
             return None
 
@@ -449,7 +546,13 @@ def run_console_session(
                 try:
                     chain_orchestrator.recover_pending_transactions()
                 except Exception as rec_err:
-                    logger.warning(f"Advertencia al recuperar transacciones pendientes: {rec_err}")
+                    logger.error(
+                        "Fallo crítico al recuperar transacciones pendientes en ChainOrchestrator: %s",
+                        rec_err,
+                    )
+                    raise RuntimeError(
+                        "Recuperación transaccional N5 fallida (fail-closed); mutaciones bloqueadas."
+                    ) from rec_err
         elif (
             getattr(chain_orchestrator, "memory_capture_service", None) is None
             and hasattr(chain_orchestrator, "set_memory_capture_service")
@@ -459,6 +562,9 @@ def run_console_session(
             if cap_svc is not None:
                 chain_orchestrator.set_memory_capture_service(cap_svc)
         return chain_orchestrator
+
+    def _mutable_allowed_now() -> tuple[bool, Optional[str]]:
+        return active_readiness.allow_mutable_operations, active_readiness.mutation_block_reason()
 
     def _ensure_goal_handler() -> Any:
         nonlocal goal_console_handler
@@ -472,9 +578,14 @@ def run_console_session(
                 ensure_orchestrator_fn=_ensure_orchestrator,
                 memory_capture_service=memory_capture_instance,
                 memory_capture_service_factory=_ensure_memory_capture_service,
-                memory_engine=_resolve_existing_memory_engine(),
+                memory_engine=(
+                    None
+                    if active_readiness.n8_status == SubsystemReadiness.BLOCKED
+                    else _resolve_existing_memory_engine()
+                ),
                 is_private_mode_fn=_is_private_mode_active,
                 allow_history_in_private_fn=_allow_history_in_private,
+                mutable_allowed_fn=_mutable_allowed_now,
                 input_fn=input_fn,
                 output_fn=output_fn,
             )
@@ -502,6 +613,9 @@ def run_console_session(
     output_fn(" J.A.R.V.I.S. — Consola Interactiva Multi-Brain")
     output_fn(" Comandos: /modo | /voz | /contexto | /memoria | /privado | /goal | /plan | /optimizar | /rollback | /limpiar | salir")
     output_fn("=======================================================")
+    startup_notice = active_readiness.format_startup_notice()
+    if startup_notice:
+        output_fn(startup_notice)
 
     try:
         while True:
@@ -598,6 +712,9 @@ def run_console_session(
 
             # 4b. Comando /optimizar <juego o ruta> -> ejecuta simulación y solicita aprobación explícita
             if lowered == "/optimizar" or lowered.startswith("/optimizar "):
+                if not active_readiness.allow_mutable_operations:
+                    output_fn(f"JARVIS: {active_readiness.mutation_block_reason()}")
+                    continue
                 if _is_private_mode_active():
                     output_fn(
                         "JARVIS: Operación '/optimizar' rechazada durante el modo privado porque "
@@ -690,6 +807,9 @@ def run_console_session(
 
             # 4c. Comando /rollback <execution_id> -> restaura los archivos desde sus backups verificados
             if lowered == "/rollback" or lowered.startswith("/rollback "):
+                if not active_readiness.allow_mutable_operations:
+                    output_fn(f"JARVIS: {active_readiness.mutation_block_reason()}")
+                    continue
                 if _is_private_mode_active():
                     output_fn(
                         "JARVIS: Operación '/rollback' rechazada durante el modo privado porque "
@@ -759,6 +879,20 @@ def run_console_session(
                 or lowered == "/incognito"
                 or lowered.startswith("/incognito ")
             ):
+                if lowered == "/memoria" or lowered.startswith("/memoria "):
+                    mem_rest = text[len("/memoria") :].strip()
+                    mem_sub = mem_rest.split(maxsplit=1)[0].lower() if mem_rest else ""
+                    is_mem_help = (not mem_sub) or (mem_sub in {"ayuda", "help", "?"})
+                    if not is_mem_help and active_readiness.n8_status == SubsystemReadiness.BLOCKED:
+                        output_fn(f"JARVIS: {active_readiness.n8_block_reason()}")
+                        continue
+                    if (
+                        not is_mem_help
+                        and not active_readiness.allow_mutable_operations
+                        and mem_sub in {"guardar", "actualizar", "revocar", "purgar", "importar", "backup", "restaurar", "reconciliar"}
+                    ):
+                        output_fn(f"JARVIS: {active_readiness.mutation_block_reason()}")
+                        continue
                 mem_handler = _ensure_memory_handler()
                 mem_reply = mem_handler.handle_command(text, input_fn=input_fn, output_fn=output_fn)
                 if tts_active and tts_engine is not None and mem_reply and not _is_private_mode_active():
@@ -770,8 +904,9 @@ def run_console_session(
 
             # 5. Procesamiento del turno mediante BrainManager (selector -> skills locales -> LLM)
             # Remediación F-09: conectar perezosamente MemoryEngine si `experiences.db` ya existe
-            # en disco (sin crearla nunca si no existe y respetando el estado privado vigente).
-            _resolve_existing_memory_engine()
+            # en disco (sin crearla nunca si no existe y respetando el estado privado y RuntimeReadiness).
+            if active_readiness.n8_status != SubsystemReadiness.BLOCKED:
+                _resolve_existing_memory_engine()
             turn_result = brain_manager.process_turn(text, voice_mode=tts_active)
 
             if turn_result.selection_source == "ONE_SHOT":
@@ -820,7 +955,13 @@ def run_console_session(
                 pass
 
 
-def run_voice_session(brain_manager: BrainManager) -> None:
+def run_voice_session(
+    brain_manager: BrainManager,
+    *,
+    runtime_readiness: Optional[RuntimeReadiness] = None,
+    journal_dir: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+) -> None:
     """
     Ejecuta el flujo de voz manos libres completo de dos niveles (`--voice`).
     Realiza importaciones diferidas para que los módulos de micrófono, Whisper y Wake Word
@@ -836,17 +977,35 @@ def run_voice_session(brain_manager: BrainManager) -> None:
 
     logger.info("=== Inicializando Modo Manos Libres (--voice) de J.A.R.V.I.S. ===")
 
+    memory = brain_manager.memory or ConversationMemory(max_turns=8)
+    skill_manager = brain_manager.skill_manager or SkillManager()
+    brain_manager.memory = memory
+    brain_manager.skill_manager = skill_manager
+
+    # Punto común de inspección y recuperación N5 -> N8 antes de habilitar el ciclo de voz.
+    if runtime_readiness is None:
+        startup_res = prepare_runtime_startup(
+            brain_manager,
+            input_mode="VOICE",
+            journal_dir=journal_dir,
+            db_path=db_path,
+        )
+        active_readiness: RuntimeReadiness = startup_res.readiness
+    else:
+        active_readiness = runtime_readiness
+        _bind_readiness_guards(brain_manager, active_readiness)
+
+    startup_notice = active_readiness.format_startup_notice()
+    if startup_notice:
+        print(startup_notice)
+
     wake_detector = WakeWordDetector(threshold=WAKE_WORD_THRESHOLD)
     recorder = AudioRecorder(sample_rate=16000)
     stt = SpeechToText()
     tts = TextToSpeech()
     sfx = SoundFX(enabled=SFX_ENABLED)
-    memory = brain_manager.memory or ConversationMemory(max_turns=8)
-    skill_manager = brain_manager.skill_manager or SkillManager()
-    brain_manager.memory = memory
-    brain_manager.skill_manager = skill_manager
-    # Remediación F-09: conectar perezosamente MemoryEngine en modo voz si `experiences.db` ya existe.
-    attach_existing_memory_engine(brain_manager)
+    if active_readiness.n8_status != SubsystemReadiness.BLOCKED:
+        attach_existing_memory_engine(brain_manager)
 
     # System Tray reactivo con callback de limpieza de memoria
     def on_tray_clear_memory() -> None:
@@ -895,7 +1054,8 @@ def run_voice_session(brain_manager: BrainManager) -> None:
         Procesa una orden hablada dentro de la sesión activa usando BrainManager
         (selector de motor -> habilidades locales -> deliberación/motores con fallback).
         """
-        attach_existing_memory_engine(brain_manager)
+        if active_readiness.n8_status != SubsystemReadiness.BLOCKED:
+            attach_existing_memory_engine(brain_manager)
         result = brain_manager.process_turn(user_transcript, voice_mode=True, sfx=sfx)
         if result.fallback_info:
             print(f"[Fallback] {result.fallback_info}")
@@ -995,12 +1155,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         lazy_init=True,
     )
 
+    startup_result = prepare_runtime_startup(
+        brain_manager,
+        input_mode=args.input_mode,
+    )
+
     if args.input_mode == "VOICE":
-        run_voice_session(brain_manager)
+        run_voice_session(
+            brain_manager,
+            runtime_readiness=startup_result.readiness,
+        )
     else:
         run_console_session(
             brain_manager,
             enable_tts=(args.input_mode == "TTS"),
+            orchestrator=startup_result.orchestrator,
+            memory_engine=startup_result.memory_engine,
+            runtime_readiness=startup_result.readiness,
         )
 
 

@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional
 from src.memory.engine import MemoryEngine
 from src.memory.models import (
     MemoryCategory,
+    MemoryPersistenceError,
     MemoryPrivateModeError,
     MemoryRetrievalTarget,
     MemoryScopeContext,
@@ -145,16 +146,31 @@ class MemoryConsoleHandler:
         )
 
     def _has_existing_or_live_db(self) -> bool:
-        """Comprueba sin escribir en disco si ya existe un motor vivo o un archivo `experiences.db`."""
+        """
+        Comprueba sin escribir en disco si ya existe un motor vivo o un archivo `experiences.db`.
+        Usa `os.stat()` explícito (nunca `Path.exists()`) para distinguir ausencia real
+        (`FileNotFoundError`) de inaccesibilidad o errores de E/S (fail-closed).
+        """
         if self._engine is not None:
             return True
-        try:
-            from src.memory.store import _default_db_path
+        import os
+        import stat
+        from src.memory.store import _default_db_path
 
-            cand = _default_db_path()
-            return cand.exists() and cand.is_file()
-        except Exception:
+        cand = _default_db_path()
+        try:
+            st = os.stat(str(cand))
+        except FileNotFoundError:
             return False
+        except PermissionError as exc:
+            raise MemoryPersistenceError(
+                f"Permiso denegado al verificar la base de datos N8 '{cand.name}': {exc}"
+            ) from exc
+        except OSError as exc:
+            raise MemoryPersistenceError(
+                f"Error de E/S al verificar la base de datos N8 '{cand.name}': {exc}"
+            ) from exc
+        return stat.S_ISREG(st.st_mode)
 
     def _reconcile_existing_db_if_present(self) -> None:
         """

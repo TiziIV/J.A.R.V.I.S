@@ -34,6 +34,7 @@ class GoalConsoleHandler:
         memory_engine: Any = None,
         is_private_mode_fn: Optional[Callable[[], bool]] = None,
         allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
+        mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = None,
         input_fn: Callable[[str], str] = input,
         output_fn: Callable[[str], None] = print,
     ) -> None:
@@ -47,6 +48,7 @@ class GoalConsoleHandler:
         self._memory_engine = memory_engine
         self._is_private_mode_fn = is_private_mode_fn
         self._allow_history_in_private_fn = allow_history_in_private_fn
+        self._mutable_allowed_fn = mutable_allowed_fn
         self._input_fn = input_fn
         self._output_fn = output_fn
 
@@ -72,6 +74,7 @@ class GoalConsoleHandler:
                 memory_engine=self._memory_engine,
                 is_private_mode_fn=self._is_private_mode_fn,
                 allow_history_in_private_fn=self._allow_history_in_private_fn,
+                mutable_allowed_fn=self._mutable_allowed_fn,
                 use_ai=False,
             )
         return self._goal_engine
@@ -195,7 +198,17 @@ class GoalConsoleHandler:
                         and t.approval_granted
                         for t in active.tasks
                     )
-                    if already_approved_chain and self.engine.chain_orchestrator is None and self._ensure_orchestrator_fn is not None:
+                    mutable_ok_now = (
+                        self._mutable_allowed_fn()[0]
+                        if self._mutable_allowed_fn is not None
+                        else True
+                    )
+                    if (
+                        mutable_ok_now
+                        and already_approved_chain
+                        and self.engine.chain_orchestrator is None
+                        and self._ensure_orchestrator_fn is not None
+                    ):
                         self.engine.set_chain_orchestrator(self._ensure_orchestrator_fn())
 
                     def _console_approval(plan: GoalPlan, awaiting: list[GoalTask]) -> bool:
@@ -214,7 +227,13 @@ class GoalConsoleHandler:
                         except (EOFError, KeyboardInterrupt):
                             return False
                         confirmed = str(answer or "").strip().lower() in _POSITIVE_CONFIRMATIONS
-                        if confirmed and needs_chain and self.engine.chain_orchestrator is None and self._ensure_orchestrator_fn is not None:
+                        if (
+                            confirmed
+                            and mutable_ok_now
+                            and needs_chain
+                            and self.engine.chain_orchestrator is None
+                            and self._ensure_orchestrator_fn is not None
+                        ):
                             self.engine.set_chain_orchestrator(self._ensure_orchestrator_fn())
                         return confirmed
 

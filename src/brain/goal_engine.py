@@ -71,6 +71,7 @@ class GoalEngine:
         memory_engine: Optional[Any] = None,
         is_private_mode_fn: Optional[Callable[[], bool]] = None,
         allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
+        mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = None,
         use_ai: bool = False,
     ) -> None:
         self.skill_manager: SkillManager = skill_manager or SkillManager()
@@ -86,6 +87,7 @@ class GoalEngine:
         self.memory_engine: Optional[Any] = resolved_mem_engine
         self._is_private_mode_fn: Optional[Callable[[], bool]] = is_private_mode_fn
         self._allow_history_in_private_fn: Optional[Callable[[], bool]] = allow_history_in_private_fn
+        self._mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = mutable_allowed_fn
         self._manual_private_mode: bool = False
         self._manual_allow_history: bool = True
         self._was_private_mode: bool = False
@@ -124,6 +126,7 @@ class GoalEngine:
             brain_manager=brain_manager,
             is_private_mode_fn=lambda: self.is_private_mode,
             allow_history_in_private_fn=lambda: self.allow_history_in_private,
+            mutable_allowed_fn=self._mutable_allowed_fn,
         )
 
         self._active_plan: Optional[GoalPlan] = None

@@ -215,6 +215,7 @@ class ExecutionSupervisor:
         brain_manager: Optional[Any] = None,
         is_private_mode_fn: Optional[Callable[[], bool]] = None,
         allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
+        mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = None,
         replan_factory: Optional[
             Callable[..., list[GoalTask]]
         ] = None,
@@ -232,7 +233,20 @@ class ExecutionSupervisor:
         self.brain_manager: Optional[Any] = brain_manager
         self._is_private_mode_fn: Optional[Callable[[], bool]] = is_private_mode_fn
         self._allow_history_in_private_fn: Optional[Callable[[], bool]] = allow_history_in_private_fn
+        self._mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = mutable_allowed_fn
         self.replan_factory = replan_factory
+
+    def _check_mutable_allowed(self) -> tuple[bool, Optional[str]]:
+        """Consulta si las operaciones mutables están habilitadas según `RuntimeReadiness` (N9.1)."""
+        if self._mutable_allowed_fn is not None:
+            return self._mutable_allowed_fn()
+        if self.brain_manager is not None:
+            readiness = getattr(self.brain_manager, "runtime_readiness", None)
+            if readiness is not None and not getattr(readiness, "allow_mutable_operations", True):
+                reason_fn = getattr(readiness, "mutation_block_reason", None)
+                reason = reason_fn() if callable(reason_fn) else None
+                return False, reason or "Operaciones mutables bloqueadas porque N5 está en estado BLOCKED."
+        return True, None
 
     def _is_private_active(self) -> bool:
         if self._is_private_mode_fn is not None and self._is_private_mode_fn() is True:
@@ -995,6 +1009,21 @@ class ExecutionSupervisor:
                 "para impedir persistencia de datos privados o históricos."
             )
 
+        # Protección fail-closed N9.1: cuando N5 está BLOCKED se impiden skills mutables o sensibles.
+        mutable_ok, block_reason = self._check_mutable_allowed()
+        if not mutable_ok:
+            from src.runtime.readiness import is_mutable_skill_call
+
+            if (
+                task.risk_category == TaskRiskCategory.SENSITIVE_OPERATION
+                or self._is_file_mutating_skill(task, skill_instance)
+                or is_mutable_skill_call(task.skill_name, params, skill_instance)
+            ):
+                raise GoalPolicyViolationError(
+                    block_reason
+                    or f"Operación mutable '{task.skill_name}' bloqueada porque N5 se encuentra en estado BLOCKED."
+                )
+
         is_doc_export = self._is_document_export_skill(task.skill_name, skill_instance)
         if is_doc_export:
             upstream_has_n8 = any(
@@ -1172,6 +1201,12 @@ class ExecutionSupervisor:
         if self._is_private_active():
             raise GoalPolicyViolationError(
                 "Operación persistente vía ChainOrchestrator bloqueada durante el modo privado para impedir escrituras en disco."
+            )
+        mutable_ok, block_reason = self._check_mutable_allowed()
+        if not mutable_ok:
+            raise GoalPolicyViolationError(
+                block_reason
+                or "Operación persistente vía ChainOrchestrator bloqueada porque N5 se encuentra en estado BLOCKED."
             )
         if self.chain_orchestrator is None:
             raise GoalPolicyViolationError(
