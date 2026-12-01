@@ -1638,6 +1638,47 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
 
 ### 3. Limitaciones y Pendientes
 
-- **Aprobación pendiente:** sujeta a nueva auditoría independiente sobre el commit de remediación.
+- **Aprobación independiente recibida (`228e962ef2a86d18a98911d2a4bac38dc2987acb`):** dictamen `APROBADO CON OBSERVACIONES` para N9.1 / Tarea 1 (observaciones menores `LOW`/`INFO` registradas como deuda técnica diferida).
 - **No modificado por alcance:** `GoalConsoleHandler` (`N91T1-F04`, severidad `LOW`) y llamadas programáticas directas fuera del runtime (`TransactionManager`/`ChainOrchestrator` cerrados en N5; reservado para Tareas 2–4 de N9.1).
 - **Hardware físico de voz:** validación física de micrófono, wake word, STT CUDA y altavoces continúa pendiente de prueba manual sobre hardware real.
+
+---
+
+## Fase N9.1 / Tarea 2 (Bloque A) — Núcleo Declarativo `ToolRegistry` (SSOT) (2026-11-30)
+
+**Estado:** **Bloque A de N9.1 / Tarea 2 implementado y verificado en aislamiento.** La Tarea 2 continúa abierta (pendientes etapas de integración **B1**, **B2** y **B3**) y **N9.1 sigue en curso** (Tareas 3 y 4 no iniciadas; sin tag nuevo, última versión `v5.5.0`).
+
+### 1. Arquitectura y Contratos Implementados
+
+- Prompt completo registrado en `prompts_history.txt` (archivo local excluido de Git).
+- **Nuevo módulo `src/tools/tool_registry.py` (núcleo SSOT declarativo, puro y lazy-safe):**
+  - Enums tipados: `ToolRiskLevel` (`LOW_RISK_EXECUTION`, `SENSITIVE_OPERATION`; sin `SAFE_PLANNING`), `MutabilityScope` (`NONE`, `SYSTEM_STATE`, `DISK_FILES`), `ExecutionChannel` (`DIRECT_SKILL`, `GOAL_SUPERVISOR`, `GOVERNED_N5_CHAIN`) y `TrustBoundary` (`TRUSTED_LOCAL`, `UNTRUSTED_EXTERNAL`).
+  - Contratos inmutables: `ActionRule`, `ToolDefinition`, `ToolCallClassification` y `ToolValidationResult`.
+  - Definiciones canónicas verificadas para las **12 herramientas core** (`system_time`, `app_launcher`, `system_info`, `web_search`, `activate_protocol`, `volume_control`, `media_control`, `clipboard_manager`, `system_power`, `file_editor`, `document_export`, `web_extraction`):
+    - `system_time` y `system_info` con esquemas JSON Schema vacíos (`properties: {}, required: []`).
+    - `clipboard_manager` con reglas explícitas de lectura (`leer`, `read`, `ver`, `mostrar` -> `LOW_RISK_EXECUTION` / `NONE`) y escritura (`copiar`, `copy`, `escribir`, `guardar`, más alias retrocompatible `"write"` -> `"copiar"` -> `SENSITIVE_OPERATION` / `SYSTEM_STATE`).
+    - `file_editor` con separación estricta entre `public_parameters_schema` (`discover`, `read` en `DIRECT_SKILL` / `GOAL_SUPERVISOR`) y esquema interno N5 (`modify`, `backup`, `rollback`, `update_key` restringidos exclusivamente a `GOVERNED_N5_CHAIN`, sin ejecutar ni autorizar mutaciones).
+    - `document_export` marcada `SENSITIVE_OPERATION` / `DISK_FILES`, `requires_approval_by_default=True`, `expose_in_llm_catalog=False` y restringida a `GOAL_SUPERVISOR` (sin `DIRECT_SKILL` permisivo).
+    - `web_extraction` con frontera explícita `UNTRUSTED_EXTERNAL` y alias `max_pages` -> `max_results`.
+  - Verificación positiva de identidad (`verify_instance_identity`) basada en `(module, qualname)` sin importar `skills.*`, bindings explícitos aislados para dobles de prueba (`with_trusted_test_bindings`, sin leer `JARVIS_ENV`) e inspección aditiva de wrappers (`wrapped_skill`, `_skill`) protegida contra ciclos (`inspect_wrapper_mutability`).
+  - Pipeline determinista de 7 pasos sin mutar entradas (`validate_call`, `classify_call`, `is_mutable_call`), rechazando `bool` en campos `integer`/`number`, colisiones ambiguas de alias/kwargs y acciones desconocidas (jamás convertidas en operaciones N5 válidas).
+  - Exportadores deterministas con copia defensiva (`export_manifest`, `export_tools_schema`, `export_skill_class_map`; sin `export_provider_tools`).
+- **Nueva suite `tests/test_tool_registry.py`:** 17 pruebas unitarias independientes sin importar `skills.*`, `src.utils.logger`, clientes LLM ni subsistemas N5–N8.
+- **Sin cambios en runtime existente:** no se modificaron `SkillManager`, `TOOLS_SCHEMA`, `IntentRouter`, `BrainManager`, N5–N8, `RuntimeReadiness`, `main.py` ni las 12 skills concretas.
+
+### 2. Verificaciones Realmente Ejecutadas
+
+- **Compilación (`py_compile`):** `src/tools/tool_registry.py` y `tests/test_tool_registry.py` -> **OK (código 0)**.
+- **Pruebas unitarias aisladas (`.\venv\Scripts\python.exe -B -m unittest tests.test_tool_registry -v`):** **17/17 OK en 0.172 s**.
+- **Sonda de aislamiento de importaciones en subproceso limpio:** `0` cargas de `skills.*`, `config.*`, `docx`, `lxml`, `faster_whisper`, `torch`, `sounddevice`, SDKs LLM, `src.brain.*`, `src.context.*`, `src.memory.*`, `src.runtime.*` ni `src.utils.*`.
+- **Higiene y seguridad Git (`git diff --check` + `GitSafetyGuard`):** **OK (0 secretos, 0 archivos sensibles en staging)**.
+- **Integridad intacta de `data/` y logs reales:**
+  - `data/file_editor_audit.jsonl`: `283.090` bytes, SHA-256 `a556adf1e3446dc23ebdd544e873b9623803d772fc273595b59dac27badda139`.
+  - `data/memory_store.json`: `1.218` bytes, SHA-256 `83640eaadff5e33feb9126f6eebb9f7960f924f01bb3a1968468014223341222`.
+  - `jarvis_system.log`: `262.761` bytes, sin escritura durante las pruebas.
+
+### 3. Verificaciones No Ejecutadas y Pendientes
+
+- **Suite global (referencia previa 700/700 en `228e962`):** no re-ejecutada en este bloque para evitar escrituras sobre `jarvis_system.log` (`tests/test_logger.py`) y artefactos temporales, dado que ningún módulo existente fue modificado.
+- **Hardware físico de voz:** no ejecutado en esta sesión.
+- **Pendiente en N9.1 / Tarea 2:** etapas **B1** (integración con `SkillManager`, `config/tools_schema.py` e `IntentRouter`), **B2** (integración con N6 `GoalSkillSelector`/`GoalPlanner`/`ExecutionSupervisor` y remediación de contratos N6) y **B3** (integración con `RuntimeReadiness` y suite global aislada).
