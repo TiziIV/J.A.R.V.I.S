@@ -1,196 +1,67 @@
+"""Módulo de esquemas públicos de herramientas (Tools Schema) para J.A.R.V.I.S.
+
+Deriva el catálogo público de herramientas para LLMs directamente desde la fuente
+única de verdad declarativa (`ToolRegistry.export_tools_schema()`), evitando
+mantener listas paralelas manuales.
+
+Garantías arquitectónicas (N9.1 / Tarea 2 - Bloque B1):
+- Excluye herramientas sensibles fuera del catálogo público LLM (ej. `document_export`).
+- Limita herramientas híbridas a su subconjunto público seguro (ej. `file_editor`
+  únicamente con `discover` y `read`, sin acciones ni metadatos internos de N5/N6).
+- Devuelve copias desacopladas para que mutaciones accidentales sobre `TOOLS_SCHEMA`
+  nunca alteren las definiciones inmutables internas de `ToolRegistry`.
 """
-Módulo de esquemas y catálogo de herramientas (Tools Schema) para J.A.R.V.I.S.
-Define los metadatos, descripciones y parámetros estructurados de todas las herramientas
-disponibles en el sistema, además de generar el System Prompt base para Function Calling.
-"""
+
+from __future__ import annotations
 
 import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-# Catálogo centralizado de esquemas de herramientas de J.A.R.V.I.S.
-# Cada herramienta define su nombre único, descripción detallada y el esquema de parámetros esperados.
-TOOLS_SCHEMA: List[Dict[str, Any]] = [
-    {
-        "name": "system_time",
-        "description": "Devuelve la hora y la fecha actual del sistema en formato de lenguaje natural para el asistente de voz.",
-        "parameters": {}  # No requiere parámetros adicionales
-    },
-    {
-        "name": "app_launcher",
-        "description": "Abre aplicaciones comunes de Windows de manera segura mediante una lista blanca (como bloc de notas, calculadora, navegador o VS Code).",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "app_name": {
-                    "type": "string",
-                    "description": "Nombre de la aplicación que se desea abrir (ej. 'bloc de notas', 'calculadora', 'code')."
-                }
-            },
-            "required": ["app_name"]
-        }
-    },
-    {
-        "name": "system_info",
-        "description": "Obtiene información del estado actual del sistema hardware (uso de CPU, memoria RAM, almacenamiento o GPU).",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "info_type": {
-                    "type": "string",
-                    "description": "Tipo de información de sistema solicitada ('cpu', 'ram', 'gpu', 'general').",
-                    "default": "general"
-                }
-            },
-            "required": []
-        }
-    },
-    {
-        "name": "web_search",
-        "description": "Realiza una búsqueda web en internet para consultar información actualizada, noticias o datos específicos.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Término o pregunta exacta que se desea buscar en la web."
-                },
-                "platform": {
-                    "type": "string",
-                    "description": "Plataforma de búsqueda: 'google' o 'youtube' (opcional, por defecto 'google').",
-                    "default": "google"
-                }
-            },
-            "required": ["query"]
-        }
-    },
-    {
-        "name": "volume_control",
-        "description": "Controla el volumen del sistema: subir, bajar o silenciar el audio maestro de Windows.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "description": "Acción a realizar: 'subir', 'bajar' o 'silenciar'."
-                }
-            },
-            "required": ["action"]
-        }
-    },
-    {
-        "name": "media_control",
-        "description": "Controla la reproducción multimedia: pausar, reproducir, siguiente o anterior canción en Windows.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "description": "Acción multimedia: 'pausar', 'reproducir', 'siguiente' o 'anterior'."
-                }
-            },
-            "required": ["action"]
-        }
-    },
-    {
-        "name": "clipboard_manager",
-        "description": "Lee el contenido del portapapeles o copia un texto al portapapeles de Windows.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "description": "Acción: 'leer' o 'copiar'."
-                },
-                "text": {
-                    "type": "string",
-                    "description": "Texto a copiar al portapapeles (solo para action 'copiar')."
-                }
-            },
-            "required": ["action"]
-        }
-    },
-    # --------------------------------------------------------------------------
-    # PROTOCOLOS COMPUESTOS STARK INDUSTRIES (Fase MCU / Stark)
-    # Justificación junior: Permite al usuario disparar secuencias complejas de acciones
-    # con una sola frase ("Protocolo de trabajo", "Diagnóstico de sistemas", "Protocolo silencio").
-    # El LLM clasifica la intención hacia 'activate_protocol' pasando el tipo como parámetro.
-    # --------------------------------------------------------------------------
-    {
-        "name": "activate_protocol",
-        "description": "Ejecuta protocolos compuestos de Stark Industries: 'trabajo' (modo programación y desarrollo), 'diagnostico' (reporte de estado de GPU, Ollama y hardware), o 'silencio' (modo sigilo y enmudecer audio).",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "protocol": {
-                    "type": "string",
-                    "description": "Nombre o tipo de protocolo a ejecutar: 'trabajo', 'diagnostico' o 'silencio'."
-                }
-            },
-            "required": ["protocol"]
-        }
-    },
-    {
-        "name": "system_power",
-        "description": "Bloquea la pantalla de Windows o cancela un apagado programado del sistema.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "description": "Acción: 'bloquear' para bloquear pantalla o 'cancelar_apagado' para abortar shutdown."
-                }
-            },
-            "required": ["action"]
-        }
-    },
-    {
-        "name": "web_extraction",
-        "description": "Extrae y normaliza contenido web estructurado (título, encabezados, párrafos, listas, enlaces y metadatos) desde una URL o lista de URLs.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "url": {
-                    "type": "string",
-                    "description": "URL HTTP o HTTPS individual para extraer contenido estructurado."
-                },
-                "urls": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Colección de URLs HTTP/HTTPS para extracción múltiple acotada."
-                },
-                "query": {
-                    "type": "string",
-                    "description": "Consulta de investigación cuando exista un proveedor de búsqueda configurado."
-                },
-                "output_format": {
-                    "type": "string",
-                    "description": "Formato de retorno: 'summary', 'json', 'markdown' o 'envelope'."
-                },
-                "max_results": {
-                    "type": "integer",
-                    "description": "Límite máximo de páginas a extraer."
-                }
-            }
-        }
-    }
-]
+from src.tools.tool_registry import ToolRegistry
 
 
-def get_system_instructions_with_tools() -> str:
-    """
-    Genera y retorna un System Prompt en español que instruye al LLM (Ollama o Gemini)
-    a comportarse como J.A.R.V.I.S y a responder estrictamente en formato JSON si detecta
-    que el usuario necesita invocar una de las herramientas documentadas en el catálogo.
+def get_tools_schema(registry: Optional[ToolRegistry] = None) -> List[Dict[str, Any]]:
+    """Obtiene una copia fresca del catálogo público de herramientas desde `ToolRegistry`.
+
+    Args:
+        registry: Instancia opcional de `ToolRegistry` para pruebas aisladas;
+            cuando se omite se consulta el registro core inmutable por defecto.
 
     Returns:
-        str: Prompt de sistema formateado con la personalidad de J.A.R.V.I.S y el catálogo de herramientas.
+        Lista desacoplada de diccionarios `{name, description, parameters}` apta
+        para consumidores del esquema público LLM.
     """
-    # Paso 1: Convertimos la lista de esquemas de herramientas a formato JSON compacto
-    # Usamos ensure_ascii=False para mantener las tildes y eñes correctamente en español.
-    tools_json = json.dumps(TOOLS_SCHEMA, ensure_ascii=False, separators=(",", ":"))
+    active_registry = registry or ToolRegistry.default_core_registry()
+    return active_registry.export_tools_schema()
 
-    # Paso 2: Construimos las instrucciones de sistema combinando la identidad de J.A.R.V.I.S
-    # con las reglas estrictas de salida estructurada (JSON) para Function Calling.
+
+# Catálogo público exportado para compatibilidad directa de importación (`TOOLS_SCHEMA`).
+# Se construye como copia profunda desde `ToolRegistry`; mutarlo no altera el registro.
+TOOLS_SCHEMA: List[Dict[str, Any]] = get_tools_schema()
+
+
+def get_system_instructions_with_tools(registry: Optional[ToolRegistry] = None) -> str:
+    """Genera un System Prompt en español con el catálogo público actual de herramientas.
+
+    Consulta `get_tools_schema()` en cada invocación para garantizar que incluso una
+    mutación externa accidental sobre la lista `TOOLS_SCHEMA` del módulo no contamine
+    las instrucciones generadas ni las definiciones internas de `ToolRegistry`.
+
+    Args:
+        registry: Registro opcional de herramientas para pruebas aisladas.
+
+    Returns:
+        str: Prompt de sistema formateado con la personalidad de J.A.R.V.I.S. y el
+        catálogo público autorizado por `ToolRegistry`.
+    """
+    # Paso 1: Exportamos una vista limpia del registro y la serializamos a JSON compacto,
+    # conservando tildes y eñes legibles en español con ensure_ascii=False.
+    schema_snapshot = get_tools_schema(registry)
+    tools_json = json.dumps(schema_snapshot, ensure_ascii=False, separators=(",", ":"))
+
+    # Paso 2: Construimos las instrucciones base de salida estructurada JSON.
+    # Nota de seguridad: este prompt describe contratos declarativos; no concede permisos
+    # ni ejecuta herramientas por sí mismo.
     system_prompt = (
         "Eres J.A.R.V.I.S., el asistente virtual inteligente, respetuoso, directo y eficiente de Tony Stark. "
         "Tu objetivo es asistir al usuario en Windows con voz o texto.\n\n"

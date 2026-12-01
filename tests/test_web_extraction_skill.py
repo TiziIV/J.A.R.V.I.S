@@ -2179,8 +2179,7 @@ class TestSecurityHardeningF01ToF06(unittest.TestCase):
                 ),
             )
             web_skill = WebExtractionSkill(config=cfg, network_policy=policy, fetcher=fetcher)
-            sm = SkillManager()
-            sm.register_skill(web_skill)
+            sm = SkillManager(core_skill_overrides={"web_extraction": web_skill})
 
             memory = ConversationMemory(max_turns=6, storage_file=None, auto_save=False)
 

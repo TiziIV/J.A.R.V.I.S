@@ -480,9 +480,12 @@ class TestDocumentExportSkillExhaustive(unittest.TestCase):
 
     # 20. Integración con SkillManager.execute_skill("document_export", ...)
     def test_20_skill_manager_integration(self) -> None:
-        sm = SkillManager()
-        # Registrar skill con el directorio de pruebas aislado para no escribir en exports/
-        sm.register_skill(DocumentExportSkill(allowed_roots=[self.test_dir]))
+        # Inyección explícita en construcción (N9.1 Bloque B1 prohíbe sobrescribir skills core con register_skill)
+        sm = SkillManager(
+            core_skill_overrides={
+                "document_export": DocumentExportSkill(allowed_roots=[self.test_dir]),
+            }
+        )
         # Invocación con diccionario posicional
         res_dict = sm.execute_skill(
             "document_export",

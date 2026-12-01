@@ -1682,3 +1682,71 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
 - **Suite global (referencia previa 700/700 en `228e962`):** no re-ejecutada en este bloque para evitar escrituras sobre `jarvis_system.log` (`tests/test_logger.py`) y artefactos temporales, dado que ningún módulo existente fue modificado.
 - **Hardware físico de voz:** no ejecutado en esta sesión.
 - **Pendiente en N9.1 / Tarea 2:** etapas **B1** (integración con `SkillManager`, `config/tools_schema.py` e `IntentRouter`), **B2** (integración con N6 `GoalSkillSelector`/`GoalPlanner`/`ExecutionSupervisor` y remediación de contratos N6) y **B3** (integración con `RuntimeReadiness` y suite global aislada).
+
+
+---
+
+## Fase N9.1 / Tarea 2 (Bloque B1) — Integración de `ToolRegistry` con `SkillManager`, `TOOLS_SCHEMA` e `IntentRouter` (2026-12-01)
+
+**Estado:** **Bloque B1 de N9.1 / Tarea 2 completado y verificado.** **La Tarea 2 continúa abierta** (`B1` no equivale a `B2` ni `B3`) y **N9.1 sigue en curso** (sin nuevo tag; última versión formalizada `v5.5.0`).
+
+### 1. Integración Realizada y Contratos Derivados desde `ToolRegistry`
+
+- Prompt íntegro del usuario registrado en `prompts_history.txt` (ignorado por Git).
+- **Componentes que consumen ahora `ToolRegistry` como SSOT:**
+  1. `config/tools_schema.py`:
+     - Eliminada la lista estática manual de 10 esquemas duplicados.
+     - `get_tools_schema()` y `TOOLS_SCHEMA` derivan directamente de `ToolRegistry.default_core_registry().export_tools_schema()` (11 herramientas públicas de `ExecutionChannel.DIRECT_SKILL` con copias defensivas profundas).
+     - `get_system_instructions_with_tools()` consulta `get_tools_schema()` en cada llamada para que mutaciones accidentales externas sobre `TOOLS_SCHEMA` nunca contaminen ni el prompt generado ni las definiciones internas del registro.
+  2. `src/tools/skill_manager.py` (`SkillManager`):
+     - Inicialización conectada a `ToolRegistry` con parámetro opcional explícito `core_skill_overrides` para configuración legítima en construcción (validada obligatoriamente contra `verify_instance_identity`).
+     - Eliminado el registro permisivo sin control de colisiones: `register_skill()` rechaza con `ValueError` cualquier intento de registrar o sobrescribir dinámicamente una herramienta core de `ToolRegistry` o colisionar con un nombre ya registrado (manteniendo tolerancia sin excepción ante entradas que no heredan de `BaseSkill`).
+     - `get_skills_manifest()` proyecta descripciones y esquemas canónicos desde `ToolRegistry` únicamente cuando la instancia supera verificación positiva de identidad (`verify_instance_identity`), omitiendo reemplazos no verificados bajo nombres core.
+     - `_is_file_mutating_skill()` delega en `ToolRegistry` (`MutabilityScope.DISK_FILES` y resolución recursiva de wrappers protegida contra ciclos).
+     - **Comportamiento ante errores de validación:** `execute_skill()` y `execute_skill_with_envelope()` verifican primero modo privado, identidad positiva (`verify_instance_identity`), validación/normalización centralizada (`ToolRegistry.validate_call`, incluyendo `write -> copiar` en `clipboard_manager` y `max_pages -> max_results` en `web_extraction`, y bloqueando `modify`/`backup`/`rollback`/`update_key`/`key_values` de `file_editor` bajo `DIRECT_SKILL`) y la guarda de `RuntimeReadiness`. Todo rechazo devuelve un mensaje `str` (`"Error: Acción rechazada en '<skill>': ..."`, o `(str, None)` con envelope) sin ejecutar la skill ni propagar excepciones inesperadas.
+     - **Compatibilidad segura con `SkillManager.__new__`:** `_get_registry()`, `is_private_mode` y `_evaluate_mutation_guard()` resuelven la ausencia de atributos internos sin lanzar `AttributeError`, sin leer `JARVIS_ENV=test` y sin otorgar privilegios por defecto a dobles no vinculados; para dobles unitarios explícitos se soporta `set_tool_registry(reg.with_trusted_test_bindings(...))`.
+  3. `src/brain/intent_router.py` (`IntentRouter` y `SKILL_CLASS_BY_TOOL_NAME`):
+     - `SKILL_CLASS_BY_TOOL_NAME` se deriva directamente de `ToolRegistry.default_core_registry().export_skill_class_map()`, eliminando la tabla manual paralela.
+     - `_normalize_tools_with_registry()` proyecta contratos públicos desde `ToolRegistry` y filtra cualquier herramienta con `expose_in_llm_catalog == False` o sin soporte `DIRECT_SKILL`.
+     - `_build_system_prompt()` genera dinámicamente las directrices desde el catálogo activo y `ToolRegistry` (eliminando la lista paralela obsoleta de 10 bullets), conservando la directiva `AISLAMIENTO DE DATOS EXTERNOS`.
+     - `_validate_payload()` y `detect_local_skill()` validan contra `ToolRegistry.validate_call(..., channel=ExecutionChannel.DIRECT_SKILL)`: parámetros desconocidos, tipos erróneos (`bool` por `int`), acciones desconocidas y acciones N5 (`modify`, `backup`, `rollback`, `update_key`) se rechazan de forma conservadora cayendo a `chat`, sin convertir acciones desconocidas en operaciones N5 ni ejecutar herramientas.
+     - **Confirmación explícita:** `IntentRouter.analyze_intent()` **continúa desconectado de `BrainManager.process_turn()`** y no se activó tool calling nativo en ningún cliente LLM.
+- **Herramientas excluidas del catálogo público LLM y motivo:**
+  - `document_export` (`expose_in_llm_catalog=False`, `ExecutionChannel.GOAL_SUPERVISOR`, `MutabilityScope.DISK_FILES`): excluida de `TOOLS_SCHEMA` y de `IntentRouter` para impedir escrituras directas en disco originadas por un modelo conversacional sin supervisión/aprobación.
+  - Subacciones internas de `file_editor` (`modify`, `backup`, `rollback`, `update_key` y parámetros `key_values`, `replacement_content`, `backup_path`): excluidas del esquema público y rechazadas fuera de `ExecutionChannel.GOVERNED_N5_CHAIN`.
+- **Ajuste documentado en tests preexistentes desactualizados:** dos líneas previas a B1 (`tests/test_document_export_skill.py` `test_20_skill_manager_integration` y `tests/test_web_extraction_skill.py` `test_end_to_end_untrusted_isolation_and_multi_turn_safety`) que sobrescribían skills core mediante `sm.register_skill(...)` tras construir `SkillManager()` se migraron a `SkillManager(core_skill_overrides={...})` para preservar el contrato de no sobrescritura dinámica.
+
+### 2. Verificaciones Realmente Ejecutadas
+
+- **Compilación (`py_compile`):** `config/tools_schema.py`, `src/tools/skill_manager.py`, `src/brain/intent_router.py`, `tests/test_tool_registry_b1.py` -> **OK (código 0)**.
+- **Matriz aislada de 18 suites ejecutadas (`505/505 OK`, 0 fallos, 0 errores):**
+  - `tests.test_tool_registry`: **17/17 OK**
+  - `tests.test_tool_registry_b1`: **14/14 OK** (nueva suite dedicada a B1 + aislamiento en subproceso limpio sin módulos pesados ni creación de archivos/BD)
+  - `tests.test_intent_router_chaos`: **34/34 OK**
+  - `tests.test_llm_routing`: **5/5 OK**
+  - `tests.test_all_skills_exhaustive`: **89/89 OK**
+  - `tests.test_advanced_features_mission`: **14/14 OK**
+  - `tests.test_continuous_session_and_protocols`: **17/17 OK**
+  - `tests.test_document_export_skill`: **41/41 OK**
+  - `tests.test_web_extraction_skill`: **26/26 OK**
+  - `tests.test_file_editor_and_chain`: **82/82 OK**
+  - `tests.test_goal_engine`: **27/27 OK**
+  - `tests.test_context_awareness_n7`: **31/31 OK**
+  - `tests.test_memory_n8_capture_and_rollback`: **8/8 OK**
+  - `tests.test_memory_n8_consultative_n6`: **7/7 OK**
+  - `tests.test_memory_n8_audit_remediation`: **20/20 OK**
+  - `tests.test_memory_n8_lifecycle`: **10/10 OK**
+  - `tests.test_runtime_readiness_n9_1`: **34/34 OK**
+  - `tests.test_brain_deliberation`: **29/29 OK**
+- **Suite global completa:** no ejecutada en su totalidad (por ejemplo se omitió `tests/test_logger.py`) para evitar escrituras directas innecesarias sobre recursos globales.
+- **Integridad verificada de `data/`:** `data/file_editor_audit.jsonl` (`283.090` bytes, SHA-256 `a556adf1e3446dc23ebdd544e873b9623803d772fc273595b59dac27badda139`) y `data/memory_store.json` (`1.218` bytes, SHA-256 `83640eaadff5e33feb9126f6eebb9f7960f924f01bb3a1968468014223341222`) intactos; `data/experiences.db`, `data/goals/` y `data/transactions/` inexistentes.
+
+### 3. Deuda Técnica Diferida para B2 y B3
+
+- **Para Bloque B2 (N6 GoalEngine):**
+  - `src/brain/goal_skill_selector.py` mantiene aún mapas paralelos manuales (`BASE_SKILL_RISK_MAP`, `FILE_MUTATING_SKILLS`, `NETWORK_SKILLS`, `SYSTEM_MUTATING_SKILLS`) y solo detecta `clipboard_manager` sensible cuando `action == "write"` (no cubre aún `"copiar"`, `"copy"`, `"escribir"`, `"guardar"` hasta migrar a `ToolRegistry.classify_call`).
+  - `src/brain/goal_supervisor.py` conserva una implementación propia de `_is_file_mutating_skill` sin protección contra ciclos en cadenas de wrappers y ejecuta instancias directamente en `self.skill_manager.skills[task.skill_name]` cuando `execute_skill` no fue sobrescrito; además, la propagación explícita del canal `ExecutionChannel.GOAL_SUPERVISOR` hacia `SkillManager` corresponde a B2 (permitiendo retirar la regla transitoria de compatibilidad sobre `document_export` en `_resolve_execution_channel_for_core_tool`).
+  - Las 5 suites históricas que construyen `SkillManager.__new__(SkillManager)` con dobles `_FakeSkill`/`_SimpleSkill` podrán adoptar `with_trusted_test_bindings()` cuando B2 conecte `GoalSkillSelector` y `GoalSupervisor` con `ToolRegistry`.
+- **Para Bloque B3 (`RuntimeReadiness` y cierre de Tarea 2):**
+  - `src/runtime/readiness.py` (`is_mutable_skill_call`) aún mantiene conjuntos paralelos (`_STRICT_READONLY_SKILLS`, `_CLIPBOARD_READONLY_ACTIONS`, `_FILE_EDITOR_READONLY_ACTIONS`) sin delegar en `ToolRegistry.is_mutable_call()` ni inspeccionar cadenas anidadas de wrappers bajo nombres de solo lectura.
+  - Ejecución aislada de la suite global completa verificando no regresión integral al cerrar la Tarea 2.
