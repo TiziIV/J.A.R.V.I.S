@@ -1557,6 +1557,9 @@ class ToolRegistry:
                     mutability=conservative_scope,
                     allowed_channels=frozenset(),
                 )
+            # La instancia superó verificación positiva (sin wrappers ni escalación de mutabilidad):
+            # la mutabilidad efectiva de la llamada se rige por su `ActionRule` o `default_mutability`.
+            wrapper_scope = MutabilityScope.NONE
 
         normalized, matched_rule, prep_errors, _ = self._consolidate_and_normalize_inputs(
             defn, params, extra_kwargs, kwargs

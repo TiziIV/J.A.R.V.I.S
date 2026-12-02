@@ -74,6 +74,14 @@ from src.memory.snapshot_guard import (
 )
 from src.memory.store import ExperienceStore
 from src.tools.skill_manager import SkillManager
+from src.tools.tool_registry import (
+    ExecutionChannel,
+    MutabilityScope,
+    ToolDefinition,
+    ToolRegistry,
+    ToolRiskLevel,
+    TrustBoundary,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -106,6 +114,29 @@ def _build_isolated_skill_manager(
     if extra:
         for name, inst in extra.items():
             sm.skills[name] = inst
+    base_reg = ToolRegistry.default_core_registry()
+    bindings: dict[str, type] = {}
+    for tid, inst in sm.skills.items():
+        if base_reg.get(tid) is not None and not base_reg.verify_instance_identity(tid, inst):
+            if getattr(inst, "wrapped_skill", None) is None and getattr(inst, "_skill", None) is None and not getattr(inst, "mutates_files", False):
+                bindings[tid] = type(inst)
+    isolated_reg = base_reg.with_trusted_test_bindings(bindings)
+    if extra and "canary_boom" in extra:
+        isolated_reg.register_definition(
+            ToolDefinition(
+                tool_id="canary_boom",
+                skill_class_name="_SimpleSkill",
+                expected_class_path=(type(extra["canary_boom"]).__module__, type(extra["canary_boom"]).__qualname__),
+                description="Skill sintética aislada para prueba de fuga H-04",
+                parameters_schema={"type": "object", "properties": {}, "required": []},
+                default_risk=ToolRiskLevel.LOW_RISK_EXECUTION,
+                default_mutability=MutabilityScope.NONE,
+                default_channels=frozenset({ExecutionChannel.GOAL_SUPERVISOR}),
+                requires_network=False,
+                trust_boundary=TrustBoundary.TRUSTED_LOCAL,
+            )
+        )
+    sm.set_tool_registry(isolated_reg)
     return sm
 
 
@@ -728,37 +759,64 @@ class TestN83AuditRemediation(unittest.TestCase):
                 is_private_mode_fn=lambda: True,
                 allow_history_in_private_fn=lambda ah=allow_hist: ah,
             )
-            for sname, sparams, meta in (
-                (
-                    "document_export",
-                    {"content": "# Confidencial privado", "format": "md", "output_path": str(self.export_dir / f"priv_{allow_hist}.md")},
-                    {"modifies_files": True},
-                ),
+            # a) `document_export` declarada: planifica, se aprueba y queda bloqueada en ejecución en privado.
+            t_doc_priv = GoalTask(
+                task_id="t_mut",
+                title="Escritura bloqueada",
+                description="Debe bloquearse en privado",
+                skill_name="document_export",
+                skill_params={
+                    "content": "# Confidencial privado",
+                    "format": "md",
+                    "output_path": str(self.export_dir / f"priv_{allow_hist}.md"),
+                },
+                risk_category=TaskRiskCategory.SENSITIVE_OPERATION,
+                requires_approval=True,
+                metadata={"modifies_files": True},
+            )
+            p_priv = ge_priv.create_goal_and_plan("Exportar informe privado", custom_tasks=[t_doc_priv])
+            ge_priv.authorize_plan(p_priv)
+            res_priv = ge_priv.execute_plan(p_priv, strict_approval=True, enable_replan=False)
+            self.assertEqual(res_priv.final_status, GoalStatus.FAILED)
+
+            # b) Wrapper (`export_alias_wrapper`) y skill mutante no declarada (`custom_file_writer`):
+            #    se rechazan desde la planificación Y también en ejecución si se inyectan tras planificar.
+            for sname, sparams in (
                 (
                     "export_alias_wrapper",
                     {"content": "# Alias privado", "format": "md", "output_path": str(self.export_dir / f"alias_{allow_hist}.md")},
-                    {},
                 ),
-                (
-                    "custom_file_writer",
-                    {},
-                    {},
-                ),
+                ("custom_file_writer", {}),
             ):
-                t_mut = GoalTask(
-                    task_id="t_mut",
-                    title="Escritura bloqueada",
-                    description="Debe bloquearse en privado",
+                t_untrusted = GoalTask(
+                    task_id="t_mut_untrusted",
+                    title="Intento no declarado o wrapper",
+                    description="Rechazo contractual y en modo privado",
                     skill_name=sname,
                     skill_params=sparams,
                     risk_category=TaskRiskCategory.SENSITIVE_OPERATION,
                     requires_approval=True,
-                    metadata=meta,
                 )
-                p_priv = ge_priv.create_goal_and_plan("Exportar informe privado", custom_tasks=[t_mut])
-                ge_priv.authorize_plan(p_priv)
-                res_priv = ge_priv.execute_plan(p_priv, strict_approval=True, enable_replan=False)
-                self.assertEqual(res_priv.final_status, GoalStatus.FAILED)
+                with self.assertRaises((GoalPlanningError, GoalPolicyViolationError)):
+                    ge_priv.create_goal_and_plan("Exportar informe privado", custom_tasks=[t_untrusted])
+
+                orig_sys = sm.skills["system_info"]
+                try:
+                    t_swapped = GoalTask(
+                        task_id="t_swap",
+                        title="Lectura antes de swap",
+                        description="Se suplanta en RAM tras planificar",
+                        skill_name="system_info",
+                        risk_category=TaskRiskCategory.LOW_RISK_EXECUTION,
+                    )
+                    p_swap = ge_priv.create_goal_and_plan("Prueba swap en privado", custom_tasks=[t_swapped])
+                    sm.skills["system_info"] = sm.skills[sname]
+                    with self.assertRaises((GoalPlanningError, GoalPolicyViolationError)):
+                        ge_priv.execute_plan(p_swap, enable_replan=False)
+                    with self.assertRaises(GoalPolicyViolationError):
+                        ge_priv.supervisor._execute_registered_skill(p_swap, t_swapped, {})
+                finally:
+                    sm.skills["system_info"] = orig_sys
 
             # Skill no mutante (`system_info`) sigue permitida en privado.
             t_ro = GoalTask(

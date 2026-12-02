@@ -1750,3 +1750,70 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
 - **Para Bloque B3 (`RuntimeReadiness` y cierre de Tarea 2):**
   - `src/runtime/readiness.py` (`is_mutable_skill_call`) aún mantiene conjuntos paralelos (`_STRICT_READONLY_SKILLS`, `_CLIPBOARD_READONLY_ACTIONS`, `_FILE_EDITOR_READONLY_ACTIONS`) sin delegar en `ToolRegistry.is_mutable_call()` ni inspeccionar cadenas anidadas de wrappers bajo nombres de solo lectura.
   - Ejecución aislada de la suite global completa verificando no regresión integral al cerrar la Tarea 2.
+
+
+---
+
+## Fase N9.1 / Tarea 2 (Bloque B2) — Integración de `ToolRegistry` con `GoalSkillSelector`, `GoalPlanner` y `GoalSupervisor` (2026-12-01)
+
+**Estado:** **Bloque B2 de N9.1 / Tarea 2 completado y verificado.** **La Tarea 2 continúa abierta** (queda pendiente el Bloque **B3** sobre `RuntimeReadiness` y cierre integral) y **N9.1 sigue en curso** (sin nuevo tag; última versión formalizada `v5.5.0`).
+
+### 1. Integración N6 <-> `ToolRegistry` y Contratos Consolidados
+
+- Prompts exactos registrados en `prompts_history.txt` (excluido de Git).
+- **Ajuste puntual en `src/tools/tool_registry.py` (`classify_call`):** cuando una instancia supera verificación positiva de identidad (`verify_instance_identity == True`, sin wrappers ni banderas mutables añadidas), su mutabilidad por llamada se rige por la `ActionRule` resuelta (evitando que `default_mutability` en herramientas híbridas como `clipboard_manager` o `file_editor` escale lecturas legítimas `leer`/`read` cuando se provee `skill_instance`, y preservando intacta la escalación conservadora en `inspect_wrapper_mutability` y ante instancias no verificadas).
+- **Integración de `src/brain/goal_skill_selector.py` (`GoalSkillSelector`):**
+  - Eliminadas todas las tablas manuales duplicadas: `BASE_SKILL_RISK_MAP`, `FILE_MUTATING_SKILLS`, `NETWORK_SKILLS` y `SYSTEM_MUTATING_SKILLS`.
+  - `has_skill()`, `classify_skill_call()`, `classify_skill_risk()`, `resolve_execution_channel()`, `validate_skill_parameters()`, `check_constraints_compliance()`, `validate_task()` y `select_skill_for_intent()` delegan íntegramente en `ToolRegistry` + `verify_instance_identity()`.
+  - `clipboard_manager`: clasifica todas las variantes de escritura (`write`, `copiar`, `copy`, `escribir`, `guardar`) como `SENSITIVE_OPERATION` / `SYSTEM_STATE` (bloqueadas bajo `read_only=True`), normaliza `write -> copiar` exigiendo `text` no vacío, y mantiene lecturas (`leer`, `read`, `ver`, `mostrar`) como `LOW_RISK_EXECUTION`.
+  - `file_editor`: diferencia acciones de lectura (`discover`, `read` -> `LOW_RISK_EXECUTION`, `ExecutionChannel.GOAL_SUPERVISOR`) de operaciones mutables (`modify`, `backup`, `rollback`, `update_key` -> `SENSITIVE_OPERATION`, `ExecutionChannel.GOVERNED_N5_CHAIN`).
+  - Rechazo fail-closed de skills no declaradas, acciones desconocidas, wrappers, ciclos y claves internas de gobernanza (`FORBIDDEN_GOVERNANCE_PARAM_KEYS`).
+- **Integración de `src/brain/goal_planner.py` (`TaskDecomposer` y `GoalPlanningEngine`):**
+  - Corregidas las discrepancias contractuales en planificación determinista:
+    - `document_export`: `format` usa el enum canónico `["md", "docx", "both"]` (reemplazado `"markdown"` por `"md"`).
+    - `activate_protocol`: usa `{"protocol": ...}` (reemplazado `"mode"`).
+    - `file_editor`: usa `"game_or_app_name"` (reemplazado `"app_name"`).
+    - `system_info`: conserva esquema público vacío `{}` y rechaza argumentos alucinados como `metric="todo"`.
+  - `_try_ai_decomposition()` valida `raw_params` con `GoalSkillSelector.validate_skill_parameters()` **antes** de `separate_grounded_skill_params()`, impidiendo el recorte silencioso de parámetros desconocidos bajo exposición N8 y bloqueando cualquier intento del modelo por inyectar `approval_granted`, tokens o canales.
+  - `build_plan()` rechaza tareas con aprobaciones o tokens preforjados antes de crear el plan.
+- **Integración de `src/brain/goal_supervisor.py` (`ExecutionSupervisor` y `PlanEvaluator`) y `src/tools/skill_manager.py`:**
+  - Eliminada la importación `FILE_MUTATING_SKILLS`, la lógica duplicada de `_is_file_mutating_skill` sin control de ciclos y **todas** las llamadas directas `skill_instance.execute(...)` / `execute_with_envelope(...)` en `goal_supervisor.py`.
+  - Añadido `SkillManager.execute_supervised_skill(..., channel=ExecutionChannel.GOAL_SUPERVISOR, approval_granted=..., approval_hash=...)`, que exige declaración en `ToolRegistry`, identidad positiva, validación en `GOAL_SUPERVISOR`, prueba explícita de aprobación vinculada (`approval_granted=True` + `approval_hash` no vacío) para operaciones sensibles/`requires_approval_by_default`, modo privado y `RuntimeReadiness`.
+  - **Retirada la compatibilidad transitoria B1 sobre `document_export`:** `SkillManager._resolve_execution_channel_for_core_tool()` evalúa siempre llamadas directas bajo `DIRECT_SKILL`, por lo que `sm.execute_skill("document_export", ...)` queda bloqueado y `document_export` solo puede ejecutarse por el flujo supervisado N6 con aprobación explícita, privacidad y readiness verificados.
+  - Revalidación contractual repetida inmediatamente antes de ejecutar cada tarea (y en `_attempt_replan` para planes regenerados), bloqueo de reutilización de hashes de aprobación entre planes, enrutamiento obligatorio de operaciones N5 a `ChainOrchestrator` (`GOVERNED_N5_CHAIN`) sin fallback directo y `PlanEvaluator.should_replan() == False` ante cualquier fallo/denegación de tarea sensible o gobernada por N5.
+- **Migración de bindings explícitos de tests (`with_trusted_test_bindings()`):**
+  - Migradas las 5 suites N6–N8 con `SkillManager.__new__` (`tests/test_goal_engine.py`, `tests/test_context_awareness_n7.py`, `tests/test_memory_n8_capture_and_rollback.py`, `tests/test_memory_n8_consultative_n6.py`, `tests/test_memory_n8_audit_remediation.py`) a registros de prueba aislados sin contaminar `ToolRegistry.default_core_registry()` ni depender de `JARVIS_ENV=test`.
+  - Actualizado `tests/test_document_export_skill.py` (`test_20_skill_manager_integration`) para verificar el rechazo en `DIRECT_SKILL` y la exigencia de aprobación explícita en `execute_supervised_skill`.
+- **`RuntimeReadiness` intacto:** `src/runtime/readiness.py` no fue modificado (`0` líneas cambiadas, reservado para B3).
+
+### 2. Verificaciones Realmente Ejecutadas
+
+- **Compilación (`py_compile`):** todos los módulos modificados y suites nuevas -> **OK (código 0)**.
+- **Matriz unificada y aislada de 20 suites ejecutadas (`541/541 OK`, 0 fallos, 0 errores):**
+  - `tests.test_tool_registry`: **17/17 OK**
+  - `tests.test_tool_registry_b1`: **14/14 OK**
+  - `tests.test_tool_registry_b2`: **12/12 OK** (nueva suite dedicada a B2)
+  - `tests.test_goal_engine`: **27/27 OK**
+  - `tests.test_context_awareness_n7`: **31/31 OK**
+  - `tests.test_memory_n8_capture_and_rollback`: **8/8 OK**
+  - `tests.test_memory_n8_consultative_n6`: **7/7 OK**
+  - `tests.test_memory_n8_audit_remediation`: **20/20 OK**
+  - `tests.test_memory_n8_lifecycle`: **10/10 OK**
+  - `tests.test_file_editor_and_chain`: **82/82 OK**
+  - `tests.test_transaction_recovery`: **24/24 OK**
+  - `tests.test_runtime_readiness_n9_1`: **34/34 OK**
+  - `tests.test_document_export_skill`: **41/41 OK**
+  - `tests.test_web_extraction_skill`: **26/26 OK**
+  - `tests.test_all_skills_exhaustive`: **89/89 OK**
+  - `tests.test_intent_router_chaos`: **34/34 OK**
+  - `tests.test_llm_routing`: **5/5 OK**
+  - `tests.test_advanced_features_mission`: **14/14 OK**
+  - `tests.test_continuous_session_and_protocols`: **17/17 OK**
+  - `tests.test_brain_deliberation`: **29/29 OK**
+- **Suite global completa:** no ejecutada en su totalidad (se omitieron suites que escriben directamente sobre recursos reales de logging como `tests/test_logger.py`).
+- **Integridad verificada de `data/`:** `data/file_editor_audit.jsonl` (`283.090` bytes, SHA-256 `a556adf1e3446dc23ebdd544e873b9623803d772fc273595b59dac27badda139`) y `data/memory_store.json` (`1.218` bytes, SHA-256 `83640eaadff5e33feb9126f6eebb9f7960f924f01bb3a1968468014223341222`) idénticos; `data/experiences.db`, `data/goals/` y `data/transactions/` inexistentes.
+
+### 3. Hallazgos Diferidos para Bloque B3
+
+- **Prioridad ALTA:** migrar `src/runtime/readiness.py` (`is_mutable_skill_call` y sus conjuntos `_STRICT_READONLY_SKILLS`, `_CLIPBOARD_READONLY_ACTIONS`, `_FILE_EDITOR_READONLY_ACTIONS`) para delegar como única fuente de verdad en `ToolRegistry.is_mutable_call()`, cubriendo también wrappers mutables anidados o cíclicos bajo nombres de solo lectura en todas las compuertas de readiness (`BrainManager`, `SkillManager` y `ExecutionSupervisor`).
+- **Prioridad MEDIA:** `ChainOrchestrator` (`src/brain/chain_orchestrator.py:1894`, fase N5 cerrada) contiene una llamada histórica tolerante `sys_skill.execute(metric="todo")` protegida por `try/except`; no afecta a `ToolRegistry` ni a N6 pero queda registrada como observación informativa. Ejecutar en B3 la suite global completa con aislamiento de `LOG_FILE_PATH` para cerrar formalmente la Tarea 2.

@@ -1,24 +1,26 @@
 """Supervisión de ejecución, evaluación, autorización y replanificación acotada para N6.
 
-Responsabilidades principales:
+Responsabilidades principales (integradas con `ToolRegistry` en N9.1 / Bloque B2):
 1. Ejecutar subtareas respetando estrictamente dependencias (`depends_on`),
    integridad de `plan_hash` y prevención de ejecuciones duplicadas.
-2. Bloquear operaciones `SENSITIVE_OPERATION` hasta recibir aprobación explícita
-   y vincular la autorización al hash estructural del plan.
-3. Delegar obligatoriamente toda edición de archivos/configuración a `ChainOrchestrator`
-   + `PolicyEngine`, impidiendo bypasses sobre `FileEditorSkill`.
-4. Controlar timeouts por tarea y globales, reintentos acotados y cancelación limpia.
-5. Evaluar resultados finales y ejecutar replanificación controlada preservando
-   tareas ya completadas e historial completo de auditoría.
+2. Revalidar cada tarea inmediatamente antes de ejecutarla contra `ToolRegistry`
+   (existencia, identidad positiva, esquema, tipos, acciones, riesgo, mutabilidad y canal).
+3. Bloquear operaciones `SENSITIVE_OPERATION` hasta recibir aprobación explícita
+   vinculada al `plan_hash` vigente, sin convertir `GOAL_SUPERVISOR` en permiso implícito.
+4. Enrutar toda skill supervisada por `SkillManager.execute_supervised_skill()` en el canal
+   `ExecutionChannel.GOAL_SUPERVISOR`, eliminando cualquier invocación directa `skill.execute()`.
+5. Delegar obligatoriamente toda operación `GOVERNED_N5_CHAIN` a `ChainOrchestrator`
+   + `PolicyEngine`, sin fallback permisivo ni replanificación ante rechazo de N5.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 import inspect
-import threading
 import json
+import threading
 import time
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
@@ -49,12 +51,24 @@ from src.brain.goal_models import (
 )
 from src.brain.goal_persistence import EphemeralGoalStore, GoalStore
 from src.brain.goal_planner import validate_plan_dag
-from src.brain.goal_skill_selector import FILE_MUTATING_SKILLS, GoalSkillSelector
+from src.brain.goal_skill_selector import GoalSkillSelector
 from src.context.policy import sanitize_untrusted_label
 from src.tools.skill_manager import SkillManager
+from src.tools.tool_registry import (
+    ExecutionChannel,
+    ToolRegistry,
+    ToolRiskLevel,
+)
 
 if TYPE_CHECKING:
     from src.brain.chain_orchestrator import ChainOrchestrator
+
+
+_MAX_SUPERVISOR_WRAPPER_SCAN: int = 8
+_DOC_EXPORT_CLASS_PATH: tuple[str, str] = (
+    "skills.document_export_skill",
+    "DocumentExportSkill",
+)
 
 
 @dataclass
@@ -108,8 +122,15 @@ class PlanEvaluator:
             return False
         if plan.goal.status == GoalStatus.CANCELLED:
             return False
-        # Las violaciones de política o falta de autorización no se esquivan replanificando.
+        # Las violaciones de política, falta de aprobación u operaciones gobernadas/sensibles N5
+        # jamás se esquivan ni degradan mediante replanificación.
         if failed_task.requires_approval and not failed_task.approval_granted:
+            return False
+        if failed_task.risk_category == TaskRiskCategory.SENSITIVE_OPERATION:
+            return False
+        if isinstance(failed_task.metadata, Mapping) and bool(
+            failed_task.metadata.get("use_chain_orchestrator")
+        ):
             return False
         return True
 
@@ -122,7 +143,6 @@ class PlanEvaluator:
     ) -> list[GoalTask]:
         """Construye subtarea alternativa segura preservando todo el trabajo completado."""
         gen = plan.replan_count + 1
-        # Evita superar el límite total de subtareas antes de crear el reemplazo.
         if len(plan.tasks) >= plan.limits.max_tasks:
             return []
 
@@ -132,8 +152,6 @@ class PlanEvaluator:
             gen += 1
             fallback_id = f"{failed_task.task_id}_r{gen}"
 
-        # Estrategia 1: si falló extracción/búsqueda web, degradar a diagnóstico local
-        # solo si aún no fue ejecutado `system_info`; si ya existe evidencia previa, reutilizarla en síntesis.
         already_ran_sysinfo = any(
             t.skill_name == "system_info" and t.status == TaskStatus.COMPLETED
             for t in plan.tasks
@@ -168,7 +186,6 @@ class PlanEvaluator:
                 )
             ]
 
-        # Estrategia 2: si falló una tarea de baja criticidad no mutante, ofrecer síntesis de contingencia.
         if failed_task.risk_category != TaskRiskCategory.SENSITIVE_OPERATION and failed_task.skill_name is not None:
             return [
                 GoalTask(
@@ -251,6 +268,8 @@ class ExecutionSupervisor:
     def _is_private_active(self) -> bool:
         if self._is_private_mode_fn is not None and self._is_private_mode_fn() is True:
             return True
+        if self.skill_manager.is_private_mode:
+            return True
         if self.memory_bridge is not None and self.memory_bridge.memory_engine is not None:
             if getattr(self.memory_bridge.memory_engine, "is_private_mode", False) is True:
                 return True
@@ -305,10 +324,7 @@ class ExecutionSupervisor:
         task_ids: Optional[list[str]] = None,
         approval_token: Optional[str] = None,
     ) -> list[str]:
-        """Otorga autorización explícita vinculada al `plan_hash` vigente.
-
-        Nunca valida planes alterados después de su creación ni saltea `PolicyEngine`.
-        """
+        """Otorga autorización explícita vinculada al `plan_hash` vigente."""
         if not plan.verify_integrity():
             raise GoalAuthorizationError(
                 f"El plan '{plan.plan_id}' fue alterado fuera de control; se revoca la autorización."
@@ -396,12 +412,15 @@ class ExecutionSupervisor:
                 "El objetivo requiere aclaración antes de poder ejecutarse."
             )
 
-        # Revalidación obligatoria de políticas antes de iniciar el ciclo.
+        # Revalidación obligatoria de contratos y políticas contra ToolRegistry antes de iniciar el ciclo.
         for task in plan.tasks:
             self.skill_selector.validate_task(task, plan.goal.constraints)
+        if not plan.verify_integrity():
+            raise GoalAuthorizationError(
+                f"El plan '{plan.plan_id}' contiene parámetros o categorías de riesgo inconsistentes con su firma aprobada."
+            )
         validate_plan_dag(plan.tasks, plan.limits)
 
-        # Verificar si el plan está en AWAITING_APPROVAL sin ninguna autorización previa y con strict_approval.
         pending_sensitive_initial = [
             t for t in plan.tasks if t.requires_approval and not t.approval_granted and t.status not in TERMINAL_TASK_STATUSES
         ]
@@ -412,7 +431,6 @@ class ExecutionSupervisor:
                 "El plan contiene operaciones sensibles sin aprobación explícita del usuario."
             )
 
-        # Transición controlada del objetivo hacia RUNNING si ya puede iniciar pasos no sensibles o aprobados.
         if plan.goal.status == GoalStatus.AWAITING_APPROVAL:
             has_unapproved_only = not any(
                 not t.requires_approval and t.status in {TaskStatus.PENDING, TaskStatus.READY}
@@ -439,8 +457,6 @@ class ExecutionSupervisor:
                         ),
                     )
             else:
-                # Primero se ejecutan las subtareas seguras/de diagnóstico; la confirmación se pedirá
-                # una sola vez al alcanzar la frontera de la primera operación sensible.
                 plan.goal.transition_to(GoalStatus.REPLANNING)
                 plan.goal.transition_to(GoalStatus.PLANNED)
                 plan.goal.transition_to(GoalStatus.RUNNING)
@@ -475,7 +491,6 @@ class ExecutionSupervisor:
             next_task = self._select_next_runnable_or_blocked_task(plan)
 
             if next_task is None:
-                # Revisar si hay alguna tarea lista pero bloqueada esperando aprobación explícita.
                 awaiting = [
                     task
                     for task in plan.tasks
@@ -502,7 +517,6 @@ class ExecutionSupervisor:
                     )
                     self._persist(plan, "awaiting_approval", {"pending": [t.task_id for t in awaiting]})
                     break
-                # No quedan tareas ejecutables ni aprobables.
                 break
 
             try:
@@ -520,7 +534,7 @@ class ExecutionSupervisor:
                     plan.goal.transition_to(GoalStatus.AWAITING_APPROVAL)
                 self._persist(plan, "awaiting_approval", {"task_id": next_task.task_id, "reason": str(auth_err)})
                 break
-            except GoalPolicyViolationError as pol_err:
+            except (GoalPolicyViolationError, GoalPlanningError) as pol_err:
                 clean_msg = redact_secrets(str(pol_err))
                 errors.append(clean_msg)
                 next_task.mark_failed(clean_msg)
@@ -541,7 +555,6 @@ class ExecutionSupervisor:
                     self._persist(plan, "task_retry", {"task_id": next_task.task_id, "retry": next_task.retry_count})
                     continue
 
-                # Se agotaron reintentos: marcar FAILED
                 next_task.mark_failed(clean_msg)
                 errors.append(f"[{next_task.task_id}] {clean_msg}")
                 plan.record_event(
@@ -559,7 +572,6 @@ class ExecutionSupervisor:
                     if replanned:
                         continue
 
-        # Cierre evaluado del objetivo si no quedó esperando aprobación ni cancelado.
         if not stopped_for_approval and plan.goal.status not in TERMINAL_GOAL_STATUSES:
             evaluated = self.evaluator.evaluate(plan)
             if evaluated == GoalStatus.AWAITING_APPROVAL:
@@ -592,7 +604,6 @@ class ExecutionSupervisor:
                     execution_result=final_result,
                 )
             except Exception:
-                # Aislamiento estricto: un fallo de memoria jamás altera el ExecutionResult N6.
                 pass
         if not stopped_for_approval and plan.goal.status in TERMINAL_GOAL_STATUSES:
             self._clear_plan_ram_context(plan)
@@ -605,7 +616,7 @@ class ExecutionSupervisor:
         *,
         input_fn: Callable[[str], str] = input,
     ) -> dict[str, Any]:
-        """Ejecuta una sola subtarea verificando integridad, dependencias, permisos y timeout."""
+        """Ejecuta una sola subtarea revalidando contrato ToolRegistry, integridad, permisos y canal."""
         if not plan.verify_integrity():
             raise GoalAuthorizationError(
                 f"Integridad del plan '{plan.plan_id}' comprometida antes de ejecutar '{task.task_id}'."
@@ -616,7 +627,6 @@ class ExecutionSupervisor:
                 f"La subtarea '{task.task_id}' ya se encuentra en estado terminal '{task.status.value}' y no puede reejecutarse."
             )
 
-        # Verifica explícitamente todas las dependencias previas.
         for dep_id in task.depends_on:
             dep_task = plan.get_task(dep_id)
             if dep_task is None or dep_task.status != TaskStatus.COMPLETED:
@@ -624,15 +634,26 @@ class ExecutionSupervisor:
                     f"La subtarea '{task.task_id}' no puede ejecutarse: su dependencia '{dep_id}' no está COMPLETED."
                 )
 
-        # Verifica invariante de autorización y política de restricciones.
+        # Revalidación obligatoria inmediatamente previa a la ejecución contra ToolRegistry:
+        # los parámetros o las instancias en SkillManager pudieron haber cambiado desde que se planificó.
         selection = self.skill_selector.validate_task(task, plan.goal.constraints)
-        if task.requires_approval and not task.approval_granted:
+        if not plan.verify_integrity():
             raise GoalAuthorizationError(
-                f"La subtarea sensible '{task.task_id}' requiere aprobación explícita previa."
+                f"Integridad del plan '{plan.plan_id}' invalidada tras revalidar '{task.task_id}'."
             )
 
+        if task.requires_approval:
+            if not task.approval_granted or not isinstance(task.approval_hash, str) or not task.approval_hash.strip():
+                raise GoalAuthorizationError(
+                    f"La subtarea sensible '{task.task_id}' requiere aprobación explícita previa vinculada al plan."
+                )
+            if plan.approval_bound_hash is not None and task.approval_hash != plan.approval_bound_hash:
+                raise GoalAuthorizationError(
+                    f"El hash de aprobación de '{task.task_id}' no coincide con el plan vigente; "
+                    "se rechaza reutilizar una aprobación fuera de contexto."
+                )
+
         if task.status == TaskStatus.PENDING:
-            target = TaskStatus.APPROVED if task.approval_granted else TaskStatus.READY
             if task.requires_approval and not task.approval_granted:
                 raise GoalAuthorizationError(
                     f"La subtarea '{task.task_id}' debe aprobarse antes de ejecutarse."
@@ -659,7 +680,8 @@ class ExecutionSupervisor:
         upstream_outputs = self._collect_upstream_outputs(plan, task)
         effective_timeout = min(task.timeout_sec, plan.limits.task_timeout_sec)
 
-        if selection.requires_chain_orchestrator:
+        # Enrutamiento determinado exclusivamente por el canal resuelto en ToolRegistry:
+        if selection.execution_channel == ExecutionChannel.GOVERNED_N5_CHAIN or selection.requires_chain_orchestrator:
             result_data = self._run_with_timeout(
                 lambda: self._execute_via_chain_orchestrator(
                     plan=plan,
@@ -675,11 +697,15 @@ class ExecutionSupervisor:
                 timeout_sec=effective_timeout,
                 task_id=task.task_id,
             )
-        else:
+        elif selection.execution_channel == ExecutionChannel.GOAL_SUPERVISOR:
             result_data = self._run_with_timeout(
                 lambda: self._execute_registered_skill(plan, task, upstream_outputs),
                 timeout_sec=effective_timeout,
                 task_id=task.task_id,
+            )
+        else:
+            raise GoalPolicyViolationError(
+                f"Canal de ejecución no autorizado ({selection.execution_channel!r}) para '{task.task_id}'."
             )
 
         summary = str(result_data.get("output_summary") or "").strip()
@@ -728,8 +754,6 @@ class ExecutionSupervisor:
         upstream_outputs: dict[str, dict[str, Any]],
     ) -> dict[str, Any]:
         """Ejecuta tareas puramente cognitivas (`SAFE_PLANNING`) aislando datos externos."""
-        # Remediación F-03: propagar trazabilidad transitiva N8 desde dependencias upstream
-        # para impedir que una síntesis posterior que consume datos N8 pase como limpia.
         upstream_n8_tainted = any(
             bool(dep_data.get("n8_tainted"))
             or (
@@ -758,7 +782,6 @@ class ExecutionSupervisor:
         for dep_id, dep_data in upstream_outputs.items():
             if dep_data.get("untrusted_envelope") or dep_data.get("n8_tainted"):
                 untrusted_count += 1
-                # El resumen se conserva únicamente dentro del JSON de observaciones escapado.
             else:
                 snippets.append(f"[{dep_id}] {dep_data.get('summary', '')}")
 
@@ -774,7 +797,6 @@ class ExecutionSupervisor:
         if safe_hw_ctx:
             untrusted_count += 1
 
-        # Revalidación obligatoria de sobres RAM N8 antes de utilizarlos en síntesis interna.
         n8_history_items: list[dict[str, Any]] = []
         n8_query_id_used: Optional[str] = None
         if self.memory_bridge is not None and self._allow_history_active():
@@ -787,8 +809,6 @@ class ExecutionSupervisor:
                 n8_query_id_used = valid_env.n8_query_id
                 task.n8_exposed_at_exec = True
                 plan.n8_context_exposed = True
-                # Guardamos las referencias N8 exactas usadas en RAM para revalidarlas antes de
-                # cualquier exportación downstream incluso si el sobre del plan se revalidó después.
                 task.set_ephemeral_annotation("n8_refs_used_at_exec", tuple(valid_env.references))
                 untrusted_count += len(valid_env.items)
                 n8_history_items = [
@@ -807,9 +827,6 @@ class ExecutionSupervisor:
             task.n8_exposed_at_exec = True
             plan.n8_context_exposed = True
 
-        # Separación estricta N7 vs N8 (remediación H-05):
-        # Las observaciones propagadas en el sobre solo incluyen subtareas N7 puras no contaminadas
-        # por N8; jamás reclasificamos contenido mezclado N7+N8 como `n7_context_awareness` puro.
         pure_n7_observations = [
             {"task_id": dep_id, "summary": data.get("summary", "")}
             for dep_id, data in upstream_outputs.items()
@@ -878,8 +895,6 @@ class ExecutionSupervisor:
             if n8_history_items:
                 ev_dict["n8_memory_ids"] = [it["memory_id"] for it in n8_history_items]
 
-        # Si hubo exposición N8, el sobre adjunto a la tarea conserva marca estructural de taint
-        # o solo el sobre N7 puro sin observaciones contaminadas para impedir fuga en GoalStore.
         if is_synthesis_n8_tainted:
             if preserved_envelope is not None:
                 clean_n7_env = dict(preserved_envelope)
@@ -940,55 +955,53 @@ class ExecutionSupervisor:
 
     @staticmethod
     def _is_document_export_skill(skill_name: Optional[str], skill_instance: Any) -> bool:
-        """Detecta `document_export` por nombre o por herencia/instancia para evitar bypass por alias."""
+        """Detecta `document_export` por nombre, clase o wrapper con protección contra ciclos."""
         if skill_name == "document_export":
             return True
         if skill_instance is None:
             return False
-        if getattr(skill_instance, "name", None) == "document_export":
-            return True
-        try:
-            from skills.document_export_skill import DocumentExportSkill
 
-            if isinstance(skill_instance, DocumentExportSkill):
+        visited: set[int] = set()
+        stack: list[tuple[Any, int]] = [(skill_instance, 0)]
+        while stack:
+            current, depth = stack.pop()
+            if current is None:
+                continue
+            obj_id = id(current)
+            if obj_id in visited or depth > _MAX_SUPERVISOR_WRAPPER_SCAN:
                 return True
-        except Exception:
-            pass
-        wrapped = getattr(skill_instance, "wrapped_skill", None) or getattr(skill_instance, "_skill", None)
-        if wrapped is not None and wrapped is not skill_instance:
-            return ExecutionSupervisor._is_document_export_skill(None, wrapped)
+            visited.add(obj_id)
+
+            if getattr(current, "name", None) == "document_export":
+                return True
+            for mro_cls in type(current).__mro__:
+                if (mro_cls.__module__, mro_cls.__qualname__) == _DOC_EXPORT_CLASS_PATH:
+                    return True
+
+            for attr_name in ("wrapped_skill", "_skill"):
+                inner = getattr(current, attr_name, None)
+                if inner is not None:
+                    stack.append((inner, depth + 1))
         return False
 
     @classmethod
-    def _is_file_mutating_skill(cls, task: GoalTask, skill_instance: Any) -> bool:
-        """
-        Determina estructuralmente si una skill puede crear, editar o exportar archivos en disco
-        (cubre `FILE_MUTATING_SKILLS`, metadatos, herencia de `FileEditorSkill`/`DocumentExportSkill`
-        y wrappers declarados para impedir bypass por nombres alternativos en modo privado).
-        """
-        if task.skill_name in FILE_MUTATING_SKILLS:
+    def _is_file_mutating_skill(
+        cls,
+        task: GoalTask,
+        skill_instance: Any,
+        *,
+        registry: Optional[ToolRegistry] = None,
+    ) -> bool:
+        """Delega la detección de mutación de archivos en disco en `ToolRegistry` (sin listas duplicadas)."""
+        meta = task.metadata if isinstance(task.metadata, Mapping) else {}
+        if bool(meta.get("modifies_files")) or bool(meta.get("use_chain_orchestrator")):
             return True
-        if isinstance(task.metadata, dict) and bool(task.metadata.get("modifies_files")):
-            return True
-        if skill_instance is None:
-            return False
-        if bool(getattr(skill_instance, "mutates_files", False)) or bool(getattr(skill_instance, "modifies_files", False)):
-            return True
-        if getattr(skill_instance, "name", None) in FILE_MUTATING_SKILLS:
-            return True
-        if cls._is_document_export_skill(task.skill_name, skill_instance):
-            return True
-        try:
-            from skills.file_editor_skill import FileEditorSkill
-
-            if isinstance(skill_instance, FileEditorSkill):
-                return True
-        except Exception:
-            pass
-        wrapped = getattr(skill_instance, "wrapped_skill", None) or getattr(skill_instance, "_skill", None)
-        if wrapped is not None and wrapped is not skill_instance:
-            return cls._is_file_mutating_skill(task, wrapped)
-        return False
+        active_reg = registry or ToolRegistry.default_core_registry()
+        return SkillManager._is_file_mutating_skill(
+            task.skill_name or "",
+            skill_instance,
+            registry=active_reg,
+        )
 
     def _execute_registered_skill(
         self,
@@ -996,27 +1009,31 @@ class ExecutionSupervisor:
         task: GoalTask,
         upstream_outputs: dict[str, dict[str, Any]],
     ) -> dict[str, Any]:
-        """Invoca una skill real del `SkillManager` preservando fronteras de confianza y privacidad."""
+        """Valida en tiempo real contra `ToolRegistry` y ejecuta exclusivamente vía `SkillManager`."""
         assert task.skill_name is not None
         params = dict(task.skill_params)
-        skill_instance = self.skill_manager.skills.get(task.skill_name)
+        registry = self.skill_manager.tool_registry
+        skills_map = getattr(self.skill_manager, "skills", {})
+        skill_instance = skills_map.get(task.skill_name) if isinstance(skills_map, Mapping) else None
 
-        # Remediación F-03.A: en modo privado (`/privado` y `/privado --sin-historial`)
-        # se bloquea estructuralmente toda skill capaz de mutar o exportar archivos en disco.
-        if self._is_private_active() and self._is_file_mutating_skill(task, skill_instance):
+        # 1. Guardia de modo privado contra escritura/exportación en disco (incluyendo wrappers y ciclos).
+        if self._is_private_active() and self._is_file_mutating_skill(
+            task, skill_instance, registry=registry
+        ):
             raise GoalPolicyViolationError(
                 f"Operación de escritura en disco mediante '{task.skill_name}' bloqueada durante el modo privado "
                 "para impedir persistencia de datos privados o históricos."
             )
 
-        # Protección fail-closed N9.1: cuando N5 está BLOCKED se impiden skills mutables o sensibles.
+        # 2. Guardia de disponibilidad del runtime (N9.1 RuntimeReadiness + clasificación ToolRegistry).
         mutable_ok, block_reason = self._check_mutable_allowed()
         if not mutable_ok:
             from src.runtime.readiness import is_mutable_skill_call
 
             if (
                 task.risk_category == TaskRiskCategory.SENSITIVE_OPERATION
-                or self._is_file_mutating_skill(task, skill_instance)
+                or self._is_file_mutating_skill(task, skill_instance, registry=registry)
+                or registry.is_mutable_call(task.skill_name, params, skill_instance=skill_instance)
                 or is_mutable_skill_call(task.skill_name, params, skill_instance)
             ):
                 raise GoalPolicyViolationError(
@@ -1024,6 +1041,18 @@ class ExecutionSupervisor:
                     or f"Operación mutable '{task.skill_name}' bloqueada porque N5 se encuentra en estado BLOCKED."
                 )
 
+        # 3. Verificación inmediata de existencia, declaración en ToolRegistry e identidad positiva.
+        defn = registry.get(task.skill_name)
+        if skill_instance is None or defn is None:
+            raise GoalPolicyViolationError(
+                f"Ejecución rechazada: la herramienta '{task.skill_name}' no está registrada o declarada en ToolRegistry."
+            )
+        if not registry.verify_instance_identity(defn.tool_id, skill_instance):
+            raise GoalPolicyViolationError(
+                f"Ejecución rechazada: la instancia de '{task.skill_name}' no superó verificación positiva de identidad."
+            )
+
+        # 4. Controles de frescura y no-fuga N8 específicos para `document_export`.
         is_doc_export = self._is_document_export_skill(task.skill_name, skill_instance)
         if is_doc_export:
             upstream_has_n8 = any(
@@ -1051,8 +1080,6 @@ class ExecutionSupervisor:
             )
             task_is_n8_tainted = self._is_task_n8_tainted(task)
 
-            # Remediación F-03.B: revalidación obligatoria de frescura N8 antes de cualquier
-            # persistencia documental en disco si el plan o sus entradas tuvieron exposición N8.
             upstream_refs_used: list[Any] = []
             for data in upstream_outputs.values():
                 for ref_u in (data.get("n8_refs_used") or ()):
@@ -1093,8 +1120,6 @@ class ExecutionSupervisor:
                         "Exportación documental rechazada: no existe puente N8 disponible para verificar frescura."
                     )
 
-            # Si la propia tarea de exportación fue propuesta bajo exposición N8, verificar
-            # que el contenido no derive de texto no anclado del LLM/N8.
             if task_is_n8_tainted:
                 anchors = collect_grounded_anchors(plan.goal)
                 grounded_p, ephemeral_p = separate_grounded_skill_params(params, anchors=anchors)
@@ -1104,8 +1129,6 @@ class ExecutionSupervisor:
                     )
                 params = grounded_p
 
-            # Filtrado estructural de `upstream_outputs`: jamás concatenar salidas con procedencia
-            # N8 (aunque el recuerdo siga activo), ni resultados que mezclen texto confiable y N8.
             if upstream_outputs:
                 clean_upstream_lines: list[str] = []
                 excluded_n8_upstream = 0
@@ -1137,6 +1160,40 @@ class ExecutionSupervisor:
                     ).strip()
                     params["content"] = redact_secrets(enriched)
 
+        # 5. Validación contractual final contra `ExecutionChannel.GOAL_SUPERVISOR`.
+        validation = registry.validate_call(
+            defn.tool_id,
+            params,
+            channel=ExecutionChannel.GOAL_SUPERVISOR,
+            strict_unknown_keys=True,
+            skill_instance=skill_instance,
+        )
+        if validation.requires_chain_orchestrator:
+            raise GoalPolicyViolationError(
+                f"La llamada a '{defn.tool_id}' requiere el canal gobernado N5 y jamás puede "
+                "ejecutarse mediante el canal GOAL_SUPERVISOR."
+            )
+        if not validation.is_valid:
+            raise GoalPolicyViolationError(
+                f"Parámetros inválidos en ejecución supervisada de '{defn.tool_id}': "
+                f"{'; '.join(validation.errors)}"
+            )
+
+        needs_approval = (
+            defn.requires_approval_by_default
+            or validation.effective_risk == ToolRiskLevel.SENSITIVE_OPERATION
+            or task.requires_approval
+        )
+        if needs_approval and (
+            not task.approval_granted
+            or not isinstance(task.approval_hash, str)
+            or not task.approval_hash.strip()
+        ):
+            raise GoalAuthorizationError(
+                f"La operación sensible '{defn.tool_id}' no cuenta con aprobación explícita vinculada al plan."
+            )
+
+        # 6. Ejecución exclusivamente a través de `SkillManager` (cero invocaciones directas `skill.execute()`).
         custom_envelope_override = (
             type(self.skill_manager).execute_skill_with_envelope
             is not SkillManager.execute_skill_with_envelope
@@ -1150,22 +1207,28 @@ class ExecutionSupervisor:
         envelope: Optional[dict[str, Any]] = None
         if custom_envelope_override:
             raw_text, envelope = self.skill_manager.execute_skill_with_envelope(
-                task.skill_name, params=params
+                defn.tool_id, params=validation.normalized_params
             )
         elif custom_exec_override:
-            raw_text = self.skill_manager.execute_skill(task.skill_name, params=params)
+            raw_text = self.skill_manager.execute_skill(
+                defn.tool_id, params=validation.normalized_params
+            )
         else:
-            skill_instance = self.skill_manager.skills[task.skill_name]
-            if hasattr(skill_instance, "execute_with_envelope"):
-                raw_text, envelope, _report = skill_instance.execute_with_envelope(params)
-            else:
-                raw_text = skill_instance.execute(**params)
+            raw_text, envelope = self.skill_manager.execute_supervised_skill(
+                defn.tool_id,
+                params=validation.normalized_params,
+                channel=ExecutionChannel.GOAL_SUPERVISOR,
+                approval_granted=task.approval_granted,
+                approval_hash=task.approval_hash,
+                suppress_log_details=bool(
+                    self._is_private_active() or getattr(plan, "n8_context_exposed", False)
+                ),
+            )
 
         text_output = redact_secrets(str(raw_text or "").strip())
         if not text_output:
             raise RuntimeError(f"La skill '{task.skill_name}' devolvió una respuesta vacía.")
 
-        # Detecta mensajes de error internos capturados por skills defensivas.
         lowered = text_output.lower()
         if "ocurrió un error interno" in lowered or lowered.startswith("error:"):
             raise RuntimeError(text_output)
@@ -1175,7 +1238,8 @@ class ExecutionSupervisor:
             "task_id": task.task_id,
             "plan_id": plan.plan_id,
             "goal_id": plan.goal.goal_id,
-            "skill_name": task.skill_name,
+            "skill_name": defn.tool_id,
+            "execution_channel": ExecutionChannel.GOAL_SUPERVISOR.value,
             "verifier_component": "ExecutionSupervisorSkillVerifier",
             "verified_at": utc_now_iso(),
             "output_length": len(text_output),
@@ -1197,7 +1261,7 @@ class ExecutionSupervisor:
         task: GoalTask,
         input_fn: Callable[[str], str],
     ) -> dict[str, Any]:
-        """Obliga a que toda modificación de archivos pase por `ChainOrchestrator` + `PolicyEngine`."""
+        """Obliga a que toda operación `GOVERNED_N5_CHAIN` pase por `ChainOrchestrator` + `PolicyEngine`."""
         if self._is_private_active():
             raise GoalPolicyViolationError(
                 "Operación persistente vía ChainOrchestrator bloqueada durante el modo privado para impedir escrituras en disco."
@@ -1213,17 +1277,66 @@ class ExecutionSupervisor:
                 "No es posible modificar archivos sin una instancia activa de ChainOrchestrator y PolicyEngine."
             )
 
-        if not task.approval_granted:
+        if not task.approval_granted or not isinstance(task.approval_hash, str) or not task.approval_hash.strip():
             raise GoalAuthorizationError(
-                f"La subtarea '{task.task_id}' requiere aprobación explícita antes de iniciar ChainOrchestrator."
+                f"La subtarea '{task.task_id}' requiere aprobación explícita vinculada al plan antes de iniciar ChainOrchestrator."
+            )
+        if plan.approval_bound_hash is not None and task.approval_hash != plan.approval_bound_hash:
+            raise GoalAuthorizationError(
+                f"El hash de aprobación en '{task.task_id}' no coincide con el plan actual; "
+                "no se permite reutilizar aprobaciones fuera de su contexto."
             )
 
+        registry = self.skill_manager.tool_registry
         meta = dict(task.metadata or {})
         params = dict(task.skill_params or {})
-        target_app = str(meta.get("target_app") or params.get("app_name") or plan.goal.context.target_app or "Sistema")
+
+        if task.skill_name is not None:
+            if task.skill_name != "file_editor":
+                raise GoalPolicyViolationError(
+                    f"La skill '{task.skill_name}' no es elegible para el canal '{ExecutionChannel.GOVERNED_N5_CHAIN.value}'."
+                )
+            skills_map = getattr(self.skill_manager, "skills", {})
+            fe_inst = skills_map.get("file_editor") if isinstance(skills_map, Mapping) else None
+            if fe_inst is None or not registry.verify_instance_identity("file_editor", fe_inst):
+                raise GoalPolicyViolationError(
+                    "Identidad inválida para 'file_editor' en SkillManager antes de delegar a ChainOrchestrator."
+                )
+            classification = registry.classify_call("file_editor", params, skill_instance=fe_inst)
+            val_channel = (
+                ExecutionChannel.GOVERNED_N5_CHAIN
+                if ExecutionChannel.GOVERNED_N5_CHAIN in classification.allowed_channels
+                else ExecutionChannel.GOAL_SUPERVISOR
+            )
+            val_res = registry.validate_call(
+                "file_editor",
+                params,
+                channel=val_channel,
+                strict_unknown_keys=True,
+                skill_instance=fe_inst,
+            )
+            if not val_res.is_valid:
+                raise GoalPolicyViolationError(
+                    f"Parámetros inválidos para 'file_editor' en canal gobernado N5: "
+                    f"{'; '.join(val_res.errors)}"
+                )
+            params = val_res.normalized_params
+
+        orch_fe = getattr(self.chain_orchestrator, "file_editor", None)
+        if orch_fe is not None and not registry.verify_instance_identity("file_editor", orch_fe):
+            raise GoalPolicyViolationError(
+                "La instancia 'file_editor' asociada a ChainOrchestrator no superó verificación positiva de identidad."
+            )
+
+        target_app = str(
+            meta.get("target_app")
+            or params.get("game_or_app_name")
+            or plan.goal.context.target_app
+            or "Sistema"
+        )
         file_path = meta.get("file_path") or params.get("file_path")
 
-        # Delegación al flujo auditado de ChainOrchestrator: preparar -> simular -> autorizar -> ejecutar.
+        # Delegación exclusiva a N5 (`ChainOrchestrator` + `PolicyEngine`): jamás existe fallback directo.
         prep = self.chain_orchestrator.prepare_interactive_optimization(
             target_app,
             file_path=file_path,
@@ -1233,10 +1346,8 @@ class ExecutionSupervisor:
         simulation = prep.get("simulation") or self.chain_orchestrator.simulate_plan(change_plan)
         approval_hash = simulation["approval_hash"]
 
-        # Validación explícita adicional mediante PolicyEngine (nunca bypass).
         self.chain_orchestrator.policy_engine.validate_plan(change_plan)
 
-        # Autorización interactiva real en ChainOrchestrator con token efímero vinculado a hash.
         auth_token = self.chain_orchestrator.authorize_plan_interactively(
             change_plan,
             approval_hash=approval_hash,
@@ -1263,6 +1374,7 @@ class ExecutionSupervisor:
                 "plan_id": plan.plan_id,
                 "goal_id": plan.goal.goal_id,
                 "execution_id": change_plan.execution_id,
+                "execution_channel": ExecutionChannel.GOVERNED_N5_CHAIN.value,
                 "approval_hash": approval_hash,
                 "verifier_component": "ExecutionSupervisorChainVerifier",
                 "verified_at": utc_now_iso(),
@@ -1279,11 +1391,10 @@ class ExecutionSupervisor:
         *,
         reason: str,
     ) -> bool:
-        """Crea tareas de reemplazo acotadas manteniendo intacto el historial y las completadas."""
+        """Crea tareas de reemplazo validadas contra `ToolRegistry` sin recortar parámetros inválidos."""
         if plan.goal.status == GoalStatus.RUNNING:
             plan.goal.transition_to(GoalStatus.REPLANNING)
 
-        # Consulta consultiva N8 previa a replanificar (solo RAM, respetando --sin-historial y fallos tolerantes).
         replan_envelope = None
         if self.memory_bridge is not None and self._allow_history_active():
             replan_envelope = self.memory_bridge.retrieve_for_goal(
@@ -1341,7 +1452,6 @@ class ExecutionSupervisor:
             plan.goal.transition_to(GoalStatus.RUNNING)
             return False
 
-        # Verifica restricciones, límites y DAG completo antes de aceptar la replanificación.
         if len(plan.tasks) + len(candidate_tasks) > plan.limits.max_tasks:
             plan.goal.transition_to(GoalStatus.RUNNING)
             return False
@@ -1351,8 +1461,6 @@ class ExecutionSupervisor:
         replan_gen = plan.replan_count + 1
         canonical_replan_pairs: Optional[list[tuple[str, list[str]]]] = None
         if replan_saw_n8:
-            # Remediación F-01: en replanificación expuesta a N8 nunca aceptamos `task_id` libre
-            # del modelo/factory; generamos IDs canónicos `t_r{gen}_{idx}` y reescribimos `depends_on`.
             try:
                 raw_replan_specs = [(t.task_id, list(t.depends_on)) for t in candidate_tasks]
                 _replan_map, canonical_replan_pairs = canonicalize_n8_task_id_map(
@@ -1366,87 +1474,103 @@ class ExecutionSupervisor:
                 return False
 
         isolated_candidates: list[GoalTask] = []
-        for idx, new_task in enumerate(candidate_tasks):
-            self.skill_selector.validate_task(new_task, plan.goal.constraints)
-            if replan_saw_n8 and canonical_replan_pairs is not None:
-                canonical_tid, mapped_deps = canonical_replan_pairs[idx]
-                skill_obj = self.skill_selector.skill_manager.skills.get(new_task.skill_name) if new_task.skill_name else None
-                skill_schema = getattr(skill_obj, "parameters", None) if skill_obj else None
-                grounded_params, eph_params = separate_grounded_skill_params(
-                    new_task.skill_params,
-                    anchors=anchors or {},
-                    skill_schema=skill_schema if isinstance(skill_schema, dict) else None,
-                )
-                if new_task.risk_category == TaskRiskCategory.SENSITIVE_OPERATION and eph_params:
+        try:
+            for idx, new_task in enumerate(candidate_tasks):
+                # Ninguna tarea regenerada puede traer aprobación preforjada.
+                if new_task.approval_granted or new_task.approval_token or new_task.approval_hash:
                     plan.goal.transition_to(GoalStatus.RUNNING)
                     return False
-                if new_task.skill_name and isinstance(skill_schema, dict):
-                    for req_field in (skill_schema.get("required") or []):
-                        if req_field not in grounded_params or grounded_params[req_field] in (None, ""):
-                            if req_field == "query" and plan.goal.raw_input.strip():
-                                grounded_params["query"] = plan.goal.raw_input.strip()[:120]
-                            else:
-                                plan.goal.transition_to(GoalStatus.RUNNING)
-                                return False
-                skel_title, skel_desc, skel_exp = build_skeleton_task_labels(
-                    task_id=canonical_tid,
-                    skill_name=new_task.skill_name,
-                    stage="replanning",
-                )
-                # Conservar exclusivamente metadatos estructurales permitidos (nunca texto libre ni ID original).
-                safe_replan_meta: dict[str, Any] = {
-                    "replan_for": failed_task.task_id,
-                    "provenance_origin": "llm_with_n8",
-                    "n8_influenced": True,
-                    "ephemeral_details_in_ram": True,
-                }
-                orig_meta = new_task.metadata if isinstance(new_task.metadata, dict) else {}
-                for flag_key in ("use_chain_orchestrator", "modifies_files", "proposed_by_ai"):
-                    if flag_key in orig_meta:
-                        safe_replan_meta[flag_key] = bool(orig_meta[flag_key])
-                if isinstance(orig_meta.get("target_app"), str) and orig_meta["target_app"].lower() in (
-                    (anchors or {}).get("grounded_scalars", set())
-                ):
-                    safe_replan_meta["target_app"] = orig_meta["target_app"]
-                if isinstance(orig_meta.get("file_path"), str) and orig_meta["file_path"] in (
-                    (anchors or {}).get("target_paths") or []
-                ):
-                    safe_replan_meta["file_path"] = orig_meta["file_path"]
 
-                clean_task = GoalTask(
-                    task_id=canonical_tid,
-                    title=skel_title,
-                    description=skel_desc,
-                    skill_name=new_task.skill_name,
-                    skill_params=grounded_params,
-                    risk_category=new_task.risk_category,
-                    requires_approval=new_task.requires_approval,
-                    depends_on=mapped_deps,
-                    expected_output=skel_exp,
-                    max_retries=new_task.max_retries,
-                    timeout_sec=new_task.timeout_sec,
-                    replan_generation=new_task.replan_generation or replan_gen,
-                    metadata=safe_replan_meta,
-                )
-                clean_task.set_ephemeral_annotation(
-                    "ai_n8_replan_task",
-                    {
-                        "title": new_task.title,
-                        "description": new_task.description,
-                        "expected_output": new_task.expected_output,
-                        "ephemeral_skill_params": eph_params,
-                    },
-                )
-                isolated_candidates.append(clean_task)
-            else:
-                isolated_candidates.append(new_task)
+                # Validación estricta contra ToolRegistry ANTES de cualquier filtrado N8:
+                # si incluye parámetros desconocidos, tipos inválidos o acciones no declaradas, se rechaza.
+                selection = self.skill_selector.validate_task(new_task, plan.goal.constraints)
+                if selection.requires_chain_orchestrator:
+                    new_task.metadata["use_chain_orchestrator"] = True
+                    new_task.metadata["modifies_files"] = True
+
+                if replan_saw_n8 and canonical_replan_pairs is not None:
+                    canonical_tid, mapped_deps = canonical_replan_pairs[idx]
+                    canonical_schema = self.skill_selector.get_canonical_skill_schema(
+                        new_task.skill_name,
+                        new_task.skill_params,
+                    )
+                    grounded_params, eph_params = separate_grounded_skill_params(
+                        new_task.skill_params,
+                        anchors=anchors or {},
+                        skill_schema=canonical_schema if isinstance(canonical_schema, dict) else None,
+                    )
+                    if new_task.risk_category == TaskRiskCategory.SENSITIVE_OPERATION and eph_params:
+                        plan.goal.transition_to(GoalStatus.RUNNING)
+                        return False
+                    if new_task.skill_name and isinstance(canonical_schema, dict):
+                        for req_field in (canonical_schema.get("required") or []):
+                            if req_field not in grounded_params or grounded_params[req_field] in (None, ""):
+                                if req_field == "query" and plan.goal.raw_input.strip():
+                                    grounded_params["query"] = plan.goal.raw_input.strip()[:120]
+                                else:
+                                    plan.goal.transition_to(GoalStatus.RUNNING)
+                                    return False
+                    skel_title, skel_desc, skel_exp = build_skeleton_task_labels(
+                        task_id=canonical_tid,
+                        skill_name=new_task.skill_name,
+                        stage="replanning",
+                    )
+                    safe_replan_meta: dict[str, Any] = {
+                        "replan_for": failed_task.task_id,
+                        "provenance_origin": "llm_with_n8",
+                        "n8_influenced": True,
+                        "ephemeral_details_in_ram": True,
+                    }
+                    orig_meta = new_task.metadata if isinstance(new_task.metadata, dict) else {}
+                    for flag_key in ("use_chain_orchestrator", "modifies_files", "proposed_by_ai"):
+                        if flag_key in orig_meta:
+                            safe_replan_meta[flag_key] = bool(orig_meta[flag_key])
+                    if isinstance(orig_meta.get("target_app"), str) and orig_meta["target_app"].lower() in (
+                        (anchors or {}).get("grounded_scalars", set())
+                    ):
+                        safe_replan_meta["target_app"] = orig_meta["target_app"]
+                    if isinstance(orig_meta.get("file_path"), str) and orig_meta["file_path"] in (
+                        (anchors or {}).get("target_paths") or []
+                    ):
+                        safe_replan_meta["file_path"] = orig_meta["file_path"]
+
+                    clean_task = GoalTask(
+                        task_id=canonical_tid,
+                        title=skel_title,
+                        description=skel_desc,
+                        skill_name=new_task.skill_name,
+                        skill_params=grounded_params,
+                        risk_category=new_task.risk_category,
+                        requires_approval=new_task.requires_approval,
+                        depends_on=mapped_deps,
+                        expected_output=skel_exp,
+                        max_retries=new_task.max_retries,
+                        timeout_sec=new_task.timeout_sec,
+                        replan_generation=new_task.replan_generation or replan_gen,
+                        metadata=safe_replan_meta,
+                    )
+                    self.skill_selector.validate_task(clean_task, plan.goal.constraints)
+                    clean_task.set_ephemeral_annotation(
+                        "ai_n8_replan_task",
+                        {
+                            "title": new_task.title,
+                            "description": new_task.description,
+                            "expected_output": new_task.expected_output,
+                            "ephemeral_skill_params": eph_params,
+                        },
+                    )
+                    isolated_candidates.append(clean_task)
+                else:
+                    isolated_candidates.append(new_task)
+
+            trial_tasks = list(plan.tasks) + list(isolated_candidates)
+            validate_plan_dag(trial_tasks, plan.limits)
+        except (GoalPlanningError, GoalPolicyViolationError, ValueError):
+            plan.goal.transition_to(GoalStatus.RUNNING)
+            return False
+
         candidate_tasks = isolated_candidates
 
-        trial_tasks = list(plan.tasks) + list(candidate_tasks)
-        validate_plan_dag(trial_tasks, plan.limits)
-
-        # Preserva tareas completadas; actualiza tareas BLOCKED que dependían de la fallida
-        # solo si hay un único reemplazo equivalente para reencaminarlas limpiamente.
         cancelled_blocked_ids: list[str] = []
         if len(candidate_tasks) == 1:
             replacement_id = candidate_tasks[0].task_id
@@ -1455,9 +1579,6 @@ class ExecutionSupervisor:
                     existing.status == TaskStatus.BLOCKED
                     and failed_task.task_id in existing.depends_on
                 ):
-                    # Como cambiar `depends_on` alteraría el plan original si estuviese aprobado,
-                    # se deja bloqueada la vieja si existía `approval_bound_hash`; si no estaba
-                    # vinculada aprobación, puede reencaminarse el grafo pendiente.
                     if plan.approval_bound_hash is None:
                         existing.depends_on = [
                             replacement_id if d == failed_task.task_id else d
@@ -1469,7 +1590,6 @@ class ExecutionSupervisor:
         plan.tasks.extend(candidate_tasks)
         plan.replan_count += 1
         plan.version += 1
-        # Invalida aprobación previa porque la estructura del plan cambió legítimamente.
         plan.approval_bound_hash = None
         plan.refresh_hash()
 

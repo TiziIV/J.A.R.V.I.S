@@ -70,6 +70,7 @@ from src.context import (
     sanitize_untrusted_label,
 )
 from src.tools.skill_manager import SkillManager
+from src.tools.tool_registry import ToolRegistry
 
 
 class _FakeSkill(BaseSkill):
@@ -99,6 +100,11 @@ def _make_isolated_skill_manager() -> SkillManager:
             parameters={"type": "object", "properties": {"action": {"type": "string"}, "file_path": {"type": "string"}}},
         ),
     }
+    sm.set_tool_registry(
+        ToolRegistry.default_core_registry().with_trusted_test_bindings(
+            {tid: _FakeSkill for tid in sm.skills}
+        )
+    )
     return sm
 
 

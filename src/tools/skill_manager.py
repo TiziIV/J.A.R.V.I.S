@@ -38,6 +38,7 @@ from src.tools.tool_registry import (
     MutabilityScope,
     ToolDefinition,
     ToolRegistry,
+    ToolRiskLevel,
 )
 
 
@@ -334,21 +335,15 @@ class SkillManager:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _resolve_execution_channel_for_core_tool(defn: ToolDefinition) -> ExecutionChannel:
-        """Determina el canal declarativo aplicable al ejecutar desde `SkillManager`.
+    def _resolve_execution_channel_for_core_tool(_defn: ToolDefinition) -> ExecutionChannel:
+        """Determina el canal declarativo aplicable a llamadas directas en `SkillManager`.
 
-        - Herramientas gobernadas por N5 (`file_editor` `modify`/`backup`/`rollback`/`update_key`)
-          se evalúan siempre bajo `DIRECT_SKILL`, por lo que quedan rechazadas en `SkillManager`.
-        - `document_export` conserva compatibilidad controlada con `SkillManager.execute_skill`
-          bajo sus guardas de identidad, modo privado y readiness (mientras permanece excluida
-          de `TOOLS_SCHEMA` e `IntentRouter`), sin adelantar la refactorización de B2/B3.
+        En N9.1 / Tarea 2 (Bloque B2), toda llamada por `execute_skill` o
+        `execute_skill_with_envelope` se evalúa estrictamente bajo `DIRECT_SKILL`:
+        - Acciones N5 de `file_editor` (`modify`/`backup`/`rollback`/`update_key`) quedan rechazadas.
+        - `document_export` (restringida a `GOAL_SUPERVISOR` con aprobación explícita) queda
+          rechazada en ejecución directa; debe invocarse mediante `execute_supervised_skill()`.
         """
-        if (
-            defn.tool_id == "document_export"
-            and defn.default_channels == frozenset({ExecutionChannel.GOAL_SUPERVISOR})
-            and not defn.action_rules
-        ):
-            return ExecutionChannel.GOAL_SUPERVISOR
         return ExecutionChannel.DIRECT_SKILL
 
     @staticmethod
@@ -640,3 +635,116 @@ class SkillManager:
                 f"Lo siento señor, ocurrió un error interno al ejecutar la habilidad {skill_name}.",
                 None,
             )
+
+    def execute_supervised_skill(
+        self,
+        skill_name: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        channel: ExecutionChannel = ExecutionChannel.GOAL_SUPERVISOR,
+        approval_granted: bool = False,
+        approval_hash: Optional[str] = None,
+        suppress_log_details: bool = False,
+    ) -> tuple[str, dict | None]:
+        """Ejecuta una herramienta declarada a través del canal supervisado N6 (`GOAL_SUPERVISOR`).
+
+        Garantías no negociables (N9.1 / Tarea 2 - Bloque B2):
+        - Solo admite `ExecutionChannel.GOAL_SUPERVISOR`; cualquier operación `GOVERNED_N5_CHAIN`
+          queda rechazada porque pertenece exclusivamente a `ChainOrchestrator`.
+        - Exige que la herramienta esté declarada en `ToolRegistry` y supere verificación
+          positiva de identidad (`verify_instance_identity`).
+        - `GOAL_SUPERVISOR` no constituye autorización implícita: cuando la herramienta o acción
+          es `SENSITIVE_OPERATION` o `requires_approval_by_default`, exige prueba explícita
+          (`approval_granted=True` y `approval_hash` no vacío).
+        - Respeta modo privado y guarda `RuntimeReadiness` (`_evaluate_mutation_guard`).
+        """
+        if channel != ExecutionChannel.GOAL_SUPERVISOR:
+            return (
+                f"Error: Acción rechazada en '{skill_name}': canal supervisado inválido ({channel!r}).",
+                None,
+            )
+
+        skills_dict = getattr(self, "skills", None)
+        if not isinstance(skill_name, str) or not isinstance(skills_dict, Mapping) or skill_name not in skills_dict:
+            return (
+                f"Error: Acción rechazada en '{skill_name}': la habilidad no está registrada en SkillManager.",
+                None,
+            )
+
+        skill_instance = skills_dict[skill_name]
+        registry = self._get_registry()
+        private_mode = self.is_private_mode
+
+        if private_mode and self._is_file_mutating_skill(skill_name, skill_instance, registry=registry):
+            return (
+                (
+                    f"Error: La habilidad de escritura en disco '{skill_name}' está bloqueada "
+                    "durante el modo privado para impedir persistencia de datos de la sesión."
+                ),
+                None,
+            )
+
+        defn = registry.get(skill_name)
+        if defn is None:
+            return (
+                f"Error: Acción rechazada en '{skill_name}': la herramienta no está declarada en ToolRegistry.",
+                None,
+            )
+
+        if not registry.verify_instance_identity(defn.tool_id, skill_instance):
+            return (
+                (
+                    f"Error: Acción rechazada en '{skill_name}': la instancia registrada no superó "
+                    f"la verificación positiva de identidad contractual "
+                    f"({defn.expected_class_path[0]}.{defn.expected_class_path[1]})."
+                ),
+                None,
+            )
+
+        validation = registry.validate_call(
+            defn.tool_id,
+            params,
+            channel=ExecutionChannel.GOAL_SUPERVISOR,
+            strict_unknown_keys=True,
+            skill_instance=skill_instance,
+        )
+        if validation.requires_chain_orchestrator or not validation.is_valid:
+            joined_errors = "; ".join(validation.errors) or "canal o parámetros no permitidos"
+            return (
+                f"Error: Acción rechazada en '{skill_name}': {joined_errors}",
+                None,
+            )
+
+        needs_explicit_approval = (
+            defn.requires_approval_by_default
+            or validation.effective_risk == ToolRiskLevel.SENSITIVE_OPERATION
+        )
+        if needs_explicit_approval and (
+            approval_granted is not True
+            or not isinstance(approval_hash, str)
+            or not approval_hash.strip()
+        ):
+            return (
+                (
+                    f"Error: Acción rechazada en '{skill_name}': la operación sensible en canal "
+                    f"'{ExecutionChannel.GOAL_SUPERVISOR.value}' requiere aprobación explícita vinculada al plan."
+                ),
+                None,
+            )
+
+        exec_args = validation.normalized_params
+        guard_error = self._evaluate_mutation_guard(skill_name, exec_args, skill_instance)
+        if guard_error is not None:
+            return guard_error, None
+
+        omit_details = bool(private_mode or suppress_log_details)
+        if omit_details:
+            print(f"[SkillManager] Ejecutando skill supervisada: '{skill_name}' (argumentos omitidos)")
+        else:
+            print(f"[SkillManager] Ejecutando skill supervisada: '{skill_name}' con argumentos: {exec_args}")
+
+        if hasattr(skill_instance, "execute_with_envelope"):
+            text_out, envelope, _report = skill_instance.execute_with_envelope(exec_args)
+            return (text_out if isinstance(text_out, str) else str(text_out)), envelope
+        result = skill_instance.execute(**exec_args)
+        return (result if isinstance(result, str) else str(result)), None

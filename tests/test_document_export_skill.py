@@ -478,35 +478,57 @@ class TestDocumentExportSkillExhaustive(unittest.TestCase):
             )
             self.assertIn("python-docx", res_docx.lower())
 
-    # 20. Integración con SkillManager.execute_skill("document_export", ...)
+    # 20. Integración gobernada con SkillManager (`DIRECT_SKILL` bloqueado vs `GOAL_SUPERVISOR` aprobado)
     def test_20_skill_manager_integration(self) -> None:
+        from src.tools.tool_registry import ExecutionChannel
+
         # Inyección explícita en construcción (N9.1 Bloque B1 prohíbe sobrescribir skills core con register_skill)
         sm = SkillManager(
             core_skill_overrides={
                 "document_export": DocumentExportSkill(allowed_roots=[self.test_dir]),
             }
         )
-        # Invocación con diccionario posicional
-        res_dict = sm.execute_skill(
+        # En N9.1 Bloque B2 se retiró la excepción permisiva de B1: `document_export` no puede
+        # ejecutarse por canal directo `execute_skill` ni sin aprobación explícita.
+        direct_blocked = sm.execute_skill(
+            "document_export",
+            {
+                "content": "# Bloqueado en DIRECT_SKILL",
+                "format": "md",
+                "output_path": str(self.test_dir / "sm_direct_blocked.md"),
+            },
+        )
+        self.assertIn("Acción rechazada", direct_blocked)
+        self.assertFalse((self.test_dir / "sm_direct_blocked.md").exists())
+
+        unapproved_sup, _ = sm.execute_supervised_skill(
+            "document_export",
+            {
+                "content": "# Sin aprobación",
+                "format": "md",
+                "output_path": str(self.test_dir / "sm_unapproved.md"),
+            },
+            channel=ExecutionChannel.GOAL_SUPERVISOR,
+            approval_granted=False,
+        )
+        self.assertIn("Acción rechazada", unapproved_sup)
+        self.assertFalse((self.test_dir / "sm_unapproved.md").exists())
+
+        # Ejecución supervisada legítima con canal `GOAL_SUPERVISOR` + prueba de aprobación vinculada
+        res_sup, env_sup = sm.execute_supervised_skill(
             "document_export",
             {
                 "content": "# Título SM\nContenido de prueba.",
                 "format": "md",
                 "output_path": str(self.test_dir / "sm_dict.md"),
-            }
+            },
+            channel=ExecutionChannel.GOAL_SUPERVISOR,
+            approval_granted=True,
+            approval_hash="plan-hash-verificado-b2",
         )
-        self.assertIn("exportado", res_dict.lower())
+        self.assertIsNone(env_sup)
+        self.assertIn("exportado", res_sup.lower())
         self.assertTrue((self.test_dir / "sm_dict.md").exists())
-
-        # Invocación con kwargs directos
-        res_kwargs = sm.execute_skill(
-            "document_export",
-            content="# Título Kwargs\nContenido prueba kwargs.",
-            format="md",
-            output_path=str(self.test_dir / "sm_kwargs.md"),
-        )
-        self.assertIn("exportado", res_kwargs.lower())
-        self.assertTrue((self.test_dir / "sm_kwargs.md").exists())
 
     # 21. Verificación del arranque y carga diferida
     def test_21_startup_and_lazy_loading(self) -> None:

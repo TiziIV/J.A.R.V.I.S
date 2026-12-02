@@ -75,6 +75,7 @@ from src.memory import (
 )
 from src.memory.policy import resolve_test_sandbox_root
 from src.tools.skill_manager import SkillManager
+from src.tools.tool_registry import ToolRegistry
 
 
 PROJECT_ROOT = settings.BASE_DIR.resolve()
@@ -126,6 +127,13 @@ def _build_skill_manager(overrides: dict[str, BaseSkill] | None = None) -> Skill
     }
     if overrides:
         sm.skills.update(overrides)
+    base_reg = ToolRegistry.default_core_registry()
+    bindings = {
+        tid: type(inst)
+        for tid, inst in sm.skills.items()
+        if base_reg.get(tid) is not None and not base_reg.verify_instance_identity(tid, inst)
+    }
+    sm.set_tool_registry(base_reg.with_trusted_test_bindings(bindings))
     return sm
 
 

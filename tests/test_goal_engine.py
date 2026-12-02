@@ -53,6 +53,7 @@ from src.brain.goal_models import (
 )
 from src.brain.goal_persistence import GoalStore
 from src.tools.skill_manager import SkillManager
+from src.tools.tool_registry import ToolRegistry
 
 
 class _FakeSkill(BaseSkill):
@@ -146,8 +147,8 @@ def _make_clean_skill_manager(overrides: dict[str, BaseSkill] | None = None) -> 
         ),
         "activate_protocol": _FakeSkill(
             "activate_protocol",
-            lambda **kw: f"Protocolo {kw.get('mode', 'diagnostico')}",
-            parameters={"type": "object", "properties": {"mode": {"type": "string"}}, "required": ["mode"]},
+            lambda **kw: f"Protocolo {kw.get('protocol', 'diagnostico')}",
+            parameters={"type": "object", "properties": {"protocol": {"type": "string"}}, "required": ["protocol"]},
         ),
         "system_power": _FakeSkill("system_power", lambda **_: "Power blocked in tests."),
         "volume_control": _FakeSkill("volume_control", lambda **_: "Volumen ajustado."),
@@ -155,6 +156,13 @@ def _make_clean_skill_manager(overrides: dict[str, BaseSkill] | None = None) -> 
     }
     if overrides:
         sm.skills.update(overrides)
+    base_reg = ToolRegistry.default_core_registry()
+    bindings = {
+        tid: type(inst)
+        for tid, inst in sm.skills.items()
+        if base_reg.get(tid) is not None and not base_reg.verify_instance_identity(tid, inst)
+    }
+    sm.set_tool_registry(base_reg.with_trusted_test_bindings(bindings))
     return sm
 
 
