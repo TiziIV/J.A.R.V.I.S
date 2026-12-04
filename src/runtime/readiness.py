@@ -1,6 +1,6 @@
 """
 Contratos de disponibilidad del runtime (`RuntimeReadiness`) y recuperación de arranque
-N5 -> N8 para PROYECTO J.A.R.V.I.S. (N9.1 — Tarea 1).
+N5 -> N8 para PROYECTO J.A.R.V.I.S. (N9.1 — Tarea 1 y Tarea 2 / Bloque B3).
 
 Principios de diseño:
 1. N5 mantiene autoridad exclusiva sobre autorización y ejecución de operaciones mutables.
@@ -11,7 +11,10 @@ Principios de diseño:
    de arranque NO crea directorios, locks ni bases de datos.
 3. N8 sigue siendo consultivo y no confiable; un fallo de N8 bloquea únicamente las capacidades
    N8 afectadas sin bloquear N5 si las garantías transaccionales de N5 permanecen intactas.
-4. No importa módulos de voz, GPU, N6, N7 ni clientes LLM, preservando el inicio liviano.
+4. En N9.1 / Tarea 2 (Bloque B3), la clasificación de mutabilidad de herramientas se delega en
+   `ToolRegistry` (SSOT) sin tablas duplicadas locales: `ToolRegistry` clasifica y
+   `RuntimeReadiness` aplica controles fail-closed sin conceder permisos.
+5. No importa módulos de voz, GPU, `skills.*`, N6, N7 ni clientes LLM, preservando el inicio liviano.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from config import settings
 from src.brain.exceptions import redact_secrets
+from src.tools.tool_registry import ToolRegistry
 from src.utils.logger import logger
 
 
@@ -54,19 +58,8 @@ _RECOVERABLE_N5_STATES: frozenset[str] = frozenset(
     }
 )
 
-# Skills estrictamente de solo lectura que siguen permitidas incluso si N5 está BLOCKED.
-_STRICT_READONLY_SKILLS: frozenset[str] = frozenset(
-    {
-        "system_time",
-        "system_info",
-        "web_search",
-        "web_extraction",
-    }
-)
-
-# Acciones de solo lectura admitidas por skills mixtas (`clipboard_manager` y `file_editor`).
-_CLIPBOARD_READONLY_ACTIONS: frozenset[str] = frozenset({"leer", "read", "ver", "mostrar"})
-_FILE_EDITOR_READONLY_ACTIONS: frozenset[str] = frozenset({"discover", "read"})
+# Instancia canónica compartida de `ToolRegistry` (solo stdlib, cero carga perezosa rota).
+_DEFAULT_TOOL_REGISTRY: ToolRegistry = ToolRegistry.default_core_registry()
 
 
 def _utc_now_iso() -> str:
@@ -252,6 +245,22 @@ class RuntimeReadiness:
             "allow_n8_writes": self.allow_n8_writes,
         }
         return raw
+
+    @staticmethod
+    def is_mutable_skill_call(
+        skill_name: str,
+        params: Optional[Mapping[str, Any]] = None,
+        skill_instance: Optional[Any] = None,
+        *,
+        registry: Optional[ToolRegistry] = None,
+    ) -> bool:
+        """Consulta la clasificación canónica de mutabilidad delegando en `ToolRegistry` (SSOT)."""
+        return is_mutable_skill_call(
+            skill_name,
+            params,
+            skill_instance,
+            registry=registry,
+        )
 
 
 @dataclass(frozen=True)
@@ -614,7 +623,13 @@ def inspect_and_recover_n5(
             else:
                 resolved_editor = file_editor
                 if resolved_editor is None and skill_manager is not None and hasattr(skill_manager, "skills"):
-                    resolved_editor = skill_manager.skills.get("file_editor")
+                    candidate_editor = skill_manager.skills.get("file_editor")
+                    mgr_reg = getattr(skill_manager, "tool_registry", None)
+                    check_reg = mgr_reg if isinstance(mgr_reg, ToolRegistry) else _DEFAULT_TOOL_REGISTRY
+                    if candidate_editor is not None and check_reg.verify_instance_identity(
+                        "file_editor", candidate_editor
+                    ):
+                        resolved_editor = candidate_editor
                 if resolved_editor is None:
                     from skills.file_editor_skill import FileEditorSkill
 
@@ -1028,44 +1043,51 @@ def inspect_and_reconcile_n8(
 
 
 # ==============================================================================
-# CLASIFICACIÓN CONSERVADORA DE SKILLS MUTABLES Y PUNTO COMÚN DE ARRANQUE
+# CLASIFICACIÓN CANÓNICA DE SKILLS MUTABLES (SSOT VÍA TOOLREGISTRY) Y ARRANQUE
 # ==============================================================================
 
 def is_mutable_skill_call(
     skill_name: str,
     params: Optional[Mapping[str, Any]] = None,
     skill_instance: Optional[Any] = None,
+    *,
+    registry: Optional[ToolRegistry] = None,
 ) -> bool:
     """
-    Determina de forma conservadora (default-deny) si invocar `skill_name` con `params`
-    constituye una operación mutable del sistema o de archivos que debe bloquearse cuando
-    N5 no está listo (`RuntimeReadiness.allow_mutable_operations == False`).
+    Determina de forma conservadora (fail-closed) si invocar `skill_name` con `params`
+    constituye una operación mutable o de identidad no verificable que debe bloquearse
+    cuando N5 no está listo (`RuntimeReadiness.allow_mutable_operations == False`).
+
+    Delega la clasificación íntegramente en `ToolRegistry.is_mutable_call()` como única
+    fuente de verdad (SSOT):
+    - Normaliza identificadores, alias de parámetros y sub-acciones mediante `ToolRegistry`.
+    - Verifica positivamente `skill_instance` cuando se proporciona y rechaza de forma
+      conservadora wrappers, ciclos, skills falsas e instancias con atributos mutantes.
+    - Ante un registro inválido o cualquier excepción inesperada durante la clasificación,
+      retorna `True` (bloqueo preventivo fail-closed).
     """
-    clean_name = (skill_name or "").strip().lower()
-    if not clean_name:
+    if registry is None:
+        active_registry: Optional[ToolRegistry] = _DEFAULT_TOOL_REGISTRY
+    elif isinstance(registry, ToolRegistry):
+        active_registry = registry
+    else:
         return True
 
-    if skill_instance is not None and (
-        bool(getattr(skill_instance, "mutates_files", False))
-        or bool(getattr(skill_instance, "modifies_files", False))
-    ):
+    try:
+        return bool(
+            active_registry.is_mutable_call(
+                skill_name,
+                params,
+                skill_instance=skill_instance,
+            )
+        )
+    except Exception as exc:
+        logger.warning(
+            "Bloqueo preventivo (fail-closed) al clasificar mutabilidad de '%s': %s",
+            redact_secrets(str(skill_name)),
+            _safe_error_text(exc),
+        )
         return True
-
-    if clean_name in _STRICT_READONLY_SKILLS:
-        return False
-
-    if clean_name == "clipboard_manager":
-        action = str((params or {}).get("action") or "").strip().lower()
-        return action not in _CLIPBOARD_READONLY_ACTIONS
-
-    if clean_name == "file_editor":
-        action = str((params or {}).get("action") or "").strip().lower()
-        return action not in _FILE_EDITOR_READONLY_ACTIONS
-
-    # Todas las demás skills (document_export, app_launcher, activate_protocol,
-    # volume_control, media_control, system_power o cualquier skill nueva no listada)
-    # se tratan conservadoramente como mutables.
-    return True
 
 
 def evaluate_runtime_startup(
@@ -1155,7 +1177,13 @@ def evaluate_runtime_startup(
 
     if skill_mgr is not None and hasattr(skill_mgr, "set_mutation_guard"):
         def _mutation_guard(skill_name: str, params: Mapping[str, Any], skill_inst: Any) -> tuple[bool, Optional[str]]:
-            if not readiness.allow_mutable_operations and is_mutable_skill_call(skill_name, params, skill_inst):
+            mgr_registry = getattr(skill_mgr, "tool_registry", None)
+            if not readiness.allow_mutable_operations and is_mutable_skill_call(
+                skill_name,
+                params,
+                skill_inst,
+                registry=mgr_registry if isinstance(mgr_registry, ToolRegistry) else None,
+            ):
                 return False, readiness.mutation_block_reason()
             return True, None
 

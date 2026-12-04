@@ -77,6 +77,7 @@ from src.runtime.readiness import (
     N8InspectionStatus,
     SubsystemReadiness,
     evaluate_runtime_startup,
+    is_mutable_skill_call,
 )
 from src.tools.skill_manager import SkillManager
 
@@ -1664,6 +1665,177 @@ class TestRuntimeReadinessN91(unittest.TestCase):
         self.assertIsNotNone(rec_after)
         assert rec_after is not None
         self.assertEqual(rec_after.status, MemoryStatus.REVOKED)
+
+    # ==================================================================
+    # N9.1 / TAREA 2 — BLOQUE B3: RUNTIMEREADINESS + TOOLREGISTRY (35–38)
+    # ==================================================================
+
+    def test_35_b3_n5_blocked_uses_tool_registry_for_hybrid_read_vs_write_skills(self) -> None:
+        """35 (B3): Con N5 BLOCKED, `RuntimeReadiness` permite lecturas híbridas (`clipboard_manager` / `file_editor`) y bloquea todos sus alias de escritura."""
+        _cfg_rf, _tx_id, editor = self._create_persisted_recovery_failed_tx("exec-n91-t35")
+        readable_ini = self.workspace_dir / "t35_readonly.ini"
+        readable_ini.write_text("[Graphics]\nVSync=0\n", encoding="utf-8")
+
+        sm = SkillManager(core_skill_overrides={"file_editor": editor})
+        bm = BrainManager(
+            initial_mode="OLLAMA",
+            ollama_brain=_DummyLLM(),  # type: ignore[arg-type]
+            codex_brain=_DummyCodexBrain(),  # type: ignore[arg-type]
+            skill_manager=sm,
+            memory=ConversationMemory(max_turns=6, storage_file=None, auto_save=False),
+            allow_cloud_fallback=False,
+            lazy_init=True,
+        )
+        res = evaluate_runtime_startup(
+            input_mode="TEXT",
+            brain_manager=bm,
+            journal_dir=self.journal_dir,
+            db_path=self.db_path,
+        )
+        self.assertFalse(res.readiness.allow_mutable_operations)
+
+        # Lectura real de `file_editor` permitida con identidad válida.
+        read_out = sm.execute_skill("file_editor", action="read", file_path=str(readable_ini))
+        self.assertIn("t35_readonly.ini", read_out)
+        self.assertIn("verificado", read_out.lower())
+
+        # Lecturas de `clipboard_manager` permitidas en todos los alias canónicos.
+        with patch.object(sm.skills["clipboard_manager"], "execute", return_value="Texto leído") as clip_spy:
+            for read_alias in ("leer", "read", "ver", "mostrar"):
+                self.assertEqual(sm.execute_skill("clipboard_manager", action=read_alias), "Texto leído")
+        self.assertEqual(clip_spy.call_count, 4)
+
+        # Todos los alias de escritura de `clipboard_manager` y acciones N5 de `file_editor` se bloquean.
+        with patch.object(
+            sm.skills["clipboard_manager"],
+            "execute",
+            side_effect=AssertionError("No debe ejecutarse escritura en portapapeles con N5 BLOCKED"),
+        ):
+            for write_alias in ("copiar", "write", "copy", "escribir", "guardar"):
+                blocked_out = sm.execute_skill("clipboard_manager", action=write_alias, text="x")
+                self.assertIn("bloqueadas", blocked_out.lower())
+
+        for n5_act in ("modify", "backup", "rollback", "update_key"):
+            self.assertTrue(is_mutable_skill_call("file_editor", {"action": n5_act}, editor))
+
+    def test_36_b3_n5_blocked_rejects_fake_homonym_and_nested_or_cyclic_wrappers(self) -> None:
+        """36 (B3): Con N5 BLOCKED, skills falsas y wrappers anidados/cíclicos bajo nombres de lectura quedan bloqueados."""
+        _cfg_rf, _tx_id, editor = self._create_persisted_recovery_failed_tx("exec-n91-t36")
+        bm = self._make_brain_manager()
+        res = evaluate_runtime_startup(
+            input_mode="TEXT",
+            brain_manager=bm,
+            journal_dir=self.journal_dir,
+            db_path=self.db_path,
+        )
+        self.assertFalse(res.readiness.allow_mutable_operations)
+        assert bm.skill_manager is not None
+
+        from skills.base_skill import BaseSkill
+
+        class _RogueTime(BaseSkill):
+            def __init__(self) -> None:
+                super().__init__(
+                    name="system_time",
+                    description="Suplantación",
+                    parameters={"type": "object", "properties": {}, "required": []},
+                )
+                self.called = False
+
+            def execute(self, **_kw: Any) -> str:
+                self.called = True
+                return "NO PERMITIDO"
+
+        class _Wrap(BaseSkill):
+            def __init__(self, name: str, inner: Any = None) -> None:
+                super().__init__(
+                    name=name,
+                    description="Wrapper",
+                    parameters={"type": "object", "properties": {}, "required": []},
+                )
+                if inner is not None:
+                    self.wrapped_skill = inner
+
+            def execute(self, **_kw: Any) -> str:
+                raise AssertionError("Wrapper no debe ejecutarse")
+
+        rogue = _RogueTime()
+        nested = _Wrap("system_time", _Wrap("mid", editor))
+        cyc_a = _Wrap("system_time")
+        cyc_b = _Wrap("system_time", cyc_a)
+        cyc_a._skill = cyc_b  # type: ignore[attr-defined]
+
+        for candidate in (rogue, nested, cyc_a):
+            self.assertTrue(is_mutable_skill_call("system_time", {}, candidate))
+
+        # Inicializar ruta local legítima primero para que `IntentRouter` conozca `system_time`,
+        # y luego sustituir en caliente la instancia por una falsa o wrapper malicioso.
+        legit_turn = bm.process_turn("qué hora es")
+        self.assertFalse(legit_turn.is_error)
+
+        orig_time = bm.skill_manager.skills["system_time"]
+        try:
+            for candidate in (rogue, nested, cyc_a):
+                bm.skill_manager.skills["system_time"] = candidate
+                turn = bm.process_turn("qué hora es")
+                self.assertTrue(turn.is_error)
+                self.assertEqual(turn.selection_source, "RUNTIME_READINESS_BLOCK")
+                direct_blocked = bm.skill_manager.execute_skill("system_time")
+                self.assertTrue(direct_blocked.startswith("Error:"))
+                self.assertIn("rechazada", direct_blocked.lower())
+        finally:
+            bm.skill_manager.skills["system_time"] = orig_time
+        self.assertFalse(rogue.called)
+
+    def test_37_b3_classification_exception_fails_closed_without_executing_skill(self) -> None:
+        """37 (B3): Si ocurre una excepción durante la clasificación en `ToolRegistry`, `is_mutable_skill_call` falla cerrado (`True`)."""
+        self._create_persisted_recovery_failed_tx("exec-n91-t37")
+        bm = self._make_brain_manager()
+        evaluate_runtime_startup(
+            input_mode="TEXT",
+            brain_manager=bm,
+            journal_dir=self.journal_dir,
+            db_path=self.db_path,
+        )
+        assert bm.skill_manager is not None
+        spy = MagicMock(return_value="NO EJECUTAR")
+        with patch.object(bm.skill_manager.skills["system_time"], "execute", spy), patch(
+            "src.runtime.readiness._DEFAULT_TOOL_REGISTRY.is_mutable_call",
+            side_effect=RuntimeError("Error inesperado en clasificador"),
+        ):
+            self.assertTrue(is_mutable_skill_call("system_time", {}))
+            turn = bm.process_turn("qué hora es")
+        self.assertTrue(turn.is_error)
+        self.assertEqual(turn.selection_source, "RUNTIME_READINESS_BLOCK")
+        spy.assert_not_called()
+
+    def test_38_b3_n5_startup_recovery_ignores_unverified_file_editor_in_skill_manager(self) -> None:
+        """38 (B3): Durante `inspect_and_recover_n5`, una instancia falsa en `skill_manager.skills['file_editor']` no es aceptada."""
+        cfg, h0, _editor, _tx_mgr, _orch = self._create_interrupted_executing_tx("exec-n91-t38")
+        bm = self._make_brain_manager()
+        assert bm.skill_manager is not None
+
+        fake_fe = MagicMock()
+        fake_fe.name = "file_editor"
+        real_fe = FileEditorSkill(
+            authorized_roots=[self.workspace_dir, self.backup_dir],
+            backup_dir=self.backup_dir,
+            audit_logger=AuditLogger(self.audit_log_path),
+            sleep_fn=lambda _s: None,
+        )
+        bm.skill_manager.skills["file_editor"] = fake_fe
+        with patch("skills.file_editor_skill.FileEditorSkill", return_value=real_fe) as fallback_ctor:
+            res = evaluate_runtime_startup(
+                input_mode="TEXT",
+                brain_manager=bm,
+                journal_dir=self.journal_dir,
+                db_path=self.db_path,
+            )
+        fallback_ctor.assert_called_once()
+        fake_fe.execute.assert_not_called()
+        self.assertEqual(res.readiness.n5.status, SubsystemReadiness.READY)
+        self.assertEqual(res.readiness.n5.inspection_status, N5InspectionStatus.RECOVERED)
+        self.assertEqual(compute_sha256_file(cfg), h0)
 
 
 if __name__ == "__main__":

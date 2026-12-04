@@ -1030,11 +1030,17 @@ class ExecutionSupervisor:
         if not mutable_ok:
             from src.runtime.readiness import is_mutable_skill_call
 
+            meta = task.metadata if isinstance(task.metadata, Mapping) else {}
             if (
                 task.risk_category == TaskRiskCategory.SENSITIVE_OPERATION
-                or self._is_file_mutating_skill(task, skill_instance, registry=registry)
-                or registry.is_mutable_call(task.skill_name, params, skill_instance=skill_instance)
-                or is_mutable_skill_call(task.skill_name, params, skill_instance)
+                or bool(meta.get("modifies_files"))
+                or bool(meta.get("use_chain_orchestrator"))
+                or is_mutable_skill_call(
+                    task.skill_name,
+                    params,
+                    skill_instance,
+                    registry=registry,
+                )
             ):
                 raise GoalPolicyViolationError(
                     block_reason

@@ -1817,3 +1817,46 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
 
 - **Prioridad ALTA:** migrar `src/runtime/readiness.py` (`is_mutable_skill_call` y sus conjuntos `_STRICT_READONLY_SKILLS`, `_CLIPBOARD_READONLY_ACTIONS`, `_FILE_EDITOR_READONLY_ACTIONS`) para delegar como única fuente de verdad en `ToolRegistry.is_mutable_call()`, cubriendo también wrappers mutables anidados o cíclicos bajo nombres de solo lectura en todas las compuertas de readiness (`BrainManager`, `SkillManager` y `ExecutionSupervisor`).
 - **Prioridad MEDIA:** `ChainOrchestrator` (`src/brain/chain_orchestrator.py:1894`, fase N5 cerrada) contiene una llamada histórica tolerante `sys_skill.execute(metric="todo")` protegida por `try/except`; no afecta a `ToolRegistry` ni a N6 pero queda registrada como observación informativa. Ejecutar en B3 la suite global completa con aislamiento de `LOG_FILE_PATH` para cerrar formalmente la Tarea 2.
+
+---
+
+## Fase N9.1 / Tarea 2 — Bloque B3
+
+### 1. Estado de Archivos e Integración Declarativa (`RuntimeReadiness` -> `ToolRegistry` SSOT)
+
+- **Duplicaciones eliminadas en `src/runtime/readiness.py`:**
+  - Eliminadas por completo las tres tablas manuales paralelas (`_STRICT_READONLY_SKILLS`, `_CLIPBOARD_READONLY_ACTIONS` y `_FILE_EDITOR_READONLY_ACTIONS`) y la ramificación ad-hoc por nombres dentro de `is_mutable_skill_call()`.
+  - Eliminada la discrepancia puntual en la compuerta de readiness de `src/brain/goal_supervisor.py` (`_execute_registered_skill` bajo `not mutable_ok`), donde la llamada auxiliar de modo privado `self._is_file_mutating_skill(...)` ignoraba `params` y bloqueaba lecturas legítimas `file_editor(action="read" | "discover")`; el control de modo privado permanece intacto y la compuerta de readiness delega ahora sin divergencias en `is_mutable_skill_call(..., registry=registry)` más los flags explícitos de tarea (`SENSITIVE_OPERATION`, `modifies_files`, `use_chain_orchestrator`).
+- **Consumo de `ToolRegistry` desde `RuntimeReadiness` (`src/runtime/readiness.py`):**
+  - Se instancia `_DEFAULT_TOOL_REGISTRY = ToolRegistry.default_core_registry()` (100 % biblioteca estándar, sin importar `skills.*`, audio/GPU, N6, N7 ni clientes LLM, preservando el arranque perezoso).
+  - `is_mutable_skill_call(skill_name, params=None, skill_instance=None, *, registry=None) -> bool` (y su alias estático `RuntimeReadiness.is_mutable_skill_call`) delega directamente en `active_registry.is_mutable_call(skill_name, params, skill_instance=skill_instance)`.
+  - En `evaluate_runtime_startup()`, la guarda `_mutation_guard` conectada en `SkillManager` reutiliza `skill_mgr.tool_registry` cuando es una instancia legítima de `ToolRegistry` (respetando bindings explícitos de prueba sin crear catálogos divergentes).
+  - Ante cualquier `registry` espurio o excepción inesperada durante la clasificación, `is_mutable_skill_call()` registra una advertencia redactada y devuelve `True` (fail-closed).
+- **Manejo de wrappers e identidades:**
+  - `RuntimeReadiness` reutiliza íntegramente `ToolRegistry.verify_instance_identity()` y `ToolRegistry._resolve_wrapper_mutability_scope()` sin reimplementar recorridos recursivos artesanales: wrappers simples, anidados y cíclicos (`wrapped_skill` / `_skill`), skills falsas homónimas, clases con módulo o `qualname` incorrectos, banderas `mutates_files`/`modifies_files` y wrappers que ocultan skills mutables bajo nombres de lectura se clasifican de forma conservadora (`True`).
+  - `inspect_and_recover_n5()` verifica también `verify_instance_identity("file_editor", candidate_editor)` antes de reutilizar una instancia de `skill_manager.skills["file_editor"]` durante recuperación de arranque.
+- **Políticas de readiness que permanecen independientes:**
+  - `RuntimeReadiness` conserva sin cambios sus políticas propias de disponibilidad y gobernanza: `allow_readonly_conversation`, `allow_mutable_operations` (dependiente del estado N5 `READY` / `READY_CLEAN` vs `BLOCKED`), `allow_n8_reads`, `allow_n8_writes`, modo privado (`private_mode` / `allow_history`), sonda SQLite en solo lectura (`?mode=ro`) y reconciliación N5 -> N8. `ToolRegistry` únicamente clasifica; N5 mantiene la autoridad exclusiva sobre mutaciones gobernadas.
+
+### 2. Pruebas Agregadas y Verificaciones Realmente Ejecutadas
+
+- **Pruebas específicas agregadas:**
+  - Nueva suite dedicada `tests/test_tool_registry_b3.py` (**12 pruebas**): verificación AST de ausencia de tablas duplicadas, aislamiento de importación en subproceso limpio, clasificación canónica y paridad exacta en las 12 herramientas core (`clipboard_manager` lectura/escritura, `file_editor` lectura vs acciones N5, desconocidas y metadata espuria), wrappers simples/anidados/cíclicos, skills falsas y módulo/clase erróneos, aislamiento de `with_trusted_test_bindings()`, lecturas permitidas vs escrituras bloqueadas con N5 `BLOCKED`, preservación de aprobación sensible y canal N5 con N5 `READY`, estados N8 `BLOCKED`/`DEGRADED`, modo privado y fallos de clasificación fail-closed en `BrainManager`, `SkillManager` y `GoalSupervisor`.
+  - Ampliación de `tests/test_runtime_readiness_n9_1.py` (**escenarios 35–38**, total **38 pruebas**): clasificación híbrida `clipboard_manager`/`file_editor` bajo N5 `BLOCKED`, bloqueo de suplantaciones y wrappers anidados/cíclicos bajo nombres de lectura, fallo cerrado ante excepción del clasificador e ignorado de instancias falsas de `file_editor` en `inspect_and_recover_n5`.
+- **Resultados exactos de ejecución bajo arnés aislado (`LOG_FILE_PATH` redirigido a directorio temporal externo):**
+  - **Compilación (`py_compile`):** `src/runtime/readiness.py`, `src/brain/goal_supervisor.py`, `tests/test_tool_registry_b3.py`, `tests/test_runtime_readiness_n9_1.py` -> **OK (código 0)**.
+  - **Suites `ToolRegistry` (A, B1, B2 y B3):** **55/55 OK** (`test_tool_registry` 17/17, `test_tool_registry_b1` 14/14, `test_tool_registry_b2` 12/12, `test_tool_registry_b3` 12/12; 0 fallos, 0 errores).
+  - **Suite completa `RuntimeReadiness` (`tests.test_runtime_readiness_n9_1`):** **38/38 OK** (0 fallos, 0 errores).
+  - **Matriz de regresión N5–N9.1 (22 suites):** **569/569 OK** (0 fallos, 0 errores).
+  - **Suite global completa del repositorio (`unittest discover -s tests -p "test_*.py"`, 40 archivos de prueba descubiertos, 0 suites omitidas):** **759/759 OK** (`ran=759, passed=759, skipped=0, failures=0, errors=0`).
+- **Integridad verificada de datos y logs protegidos (antes == después):**
+  - `data/memory_store.json`: `1.218` bytes, SHA-256 `83640EAADFF5E33FEB9126F6EEBB9F7960F924F01BB3A1968468014223341222` (intacto).
+  - `data/file_editor_audit.jsonl`: `283.090` bytes, SHA-256 `A556ADF1E3446DC23EBDD544E873B9623803D772FC273595B59DAC27BADDA139` (intacto).
+  - `jarvis_system.log`: `265.311` bytes, SHA-256 `D648B20578E9C1B18C9DF2CB61495F37C9F259461F2BE04916A2E60A915084CF` (intacto, `0` bytes añadidos).
+  - `data/experiences.db`, `data/goals/` y `data/transactions/`: inexistentes (`False`); `exports/`: vacío.
+- **Publicación y sincronización Git:** commit de cierre de N9.1 / Tarea 2 — Bloque B3 auditado con `GitSafetyGuard` y sincronizado en `origin/main` (`HEAD == origin/main`), preservando el tag histórico `v5.5.0`.
+
+### 3. Observaciones Residuales (No Bloqueantes)
+
+- **Observación informativa fuera de alcance (fase N5 cerrada):** `ChainOrchestrator` (`src/brain/chain_orchestrator.py:1894`) mantiene la llamada histórica tolerante `sys_skill.execute(metric="todo")` protegida por `try/except` para telemetría opcional de hardware; no elude `ToolRegistry` ni `RuntimeReadiness` y no requiere reabrir N5.
+- **Estado de N9.1 / Tarea 2 (`ToolRegistry` SSOT):** Bloques A, B1, B2 y B3 completados y verificados con suite global íntegra (`759/759 OK`). `IntentRouter.analyze_intent()` continúa desconectado de `BrainManager.process_turn()` y el inicio de N9.2 permanece pendiente de instrucción explícita.
