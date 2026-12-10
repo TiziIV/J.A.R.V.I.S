@@ -1799,11 +1799,19 @@ class TestRuntimeReadinessN91(unittest.TestCase):
         )
         assert bm.skill_manager is not None
         spy = MagicMock(return_value="NO EJECUTAR")
-        with patch.object(bm.skill_manager.skills["system_time"], "execute", spy), patch(
+        with patch(
             "src.runtime.readiness._DEFAULT_TOOL_REGISTRY.is_mutable_call",
-            side_effect=RuntimeError("Error inesperado en clasificador"),
+            side_effect=RuntimeError("Error inesperado en clasificador por defecto"),
         ):
             self.assertTrue(is_mutable_skill_call("system_time", {}))
+
+        # Con la remediación F02, `BrainManager.process_turn` consulta el `ToolRegistry`
+        # efectivo asociado a `bm.skill_manager` (y no `_DEFAULT_TOOL_REGISTRY` global).
+        with patch.object(bm.skill_manager.skills["system_time"], "execute", spy), patch.object(
+            bm.skill_manager.tool_registry,
+            "is_mutable_call",
+            side_effect=RuntimeError("Error inesperado en clasificador efectivo"),
+        ):
             turn = bm.process_turn("qué hora es")
         self.assertTrue(turn.is_error)
         self.assertEqual(turn.selection_source, "RUNTIME_READINESS_BLOCK")

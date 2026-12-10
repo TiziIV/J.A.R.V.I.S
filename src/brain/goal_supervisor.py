@@ -362,6 +362,32 @@ class ExecutionSupervisor:
         self._persist(plan, "approval_granted", {"approved_task_ids": approved_ids})
         return approved_ids
 
+    @staticmethod
+    def _enforce_task_approval_binding(
+        plan: GoalPlan,
+        task: GoalTask,
+        *,
+        require_approval: bool = False,
+    ) -> None:
+        """Exige vínculo explícito, no vacío y coincidente entre `task.approval_hash`, `plan.approval_bound_hash` y `plan_hash`."""
+        must_validate = (
+            require_approval
+            or task.requires_approval
+            or task.risk_category == TaskRiskCategory.SENSITIVE_OPERATION
+            or task.approval_granted
+            or task.status == TaskStatus.APPROVED
+            or task.approval_hash is not None
+            or task.approval_token is not None
+        )
+        if not must_validate:
+            return
+        ok, reason = plan.validate_task_approval_binding(task)
+        if not ok:
+            raise GoalAuthorizationError(
+                reason
+                or f"La subtarea sensible '{task.task_id}' requiere aprobación explícita vinculada al hash vigente del plan."
+            )
+
     def cancel_goal(self, plan: GoalPlan, *, reason: str = "Cancelado por el usuario.") -> GoalPlan:
         """Cancela ordenadamente las tareas pendientes preservando las ya completadas."""
         if plan.goal.status in TERMINAL_GOAL_STATUSES:
@@ -526,8 +552,17 @@ class ExecutionSupervisor:
                     input_fn=input_fn,
                 )
             except GoalAuthorizationError as auth_err:
+                # Si el fallo proviene de manipulación estructural o aprobación forjada/desvinculada
+                # (y no de una tarea simplemente pendiente de confirmar), falla cerrado incluso con strict_approval=False.
+                has_tampered_approval = (
+                    not plan.verify_integrity()
+                    or next_task.approval_granted
+                    or next_task.status == TaskStatus.APPROVED
+                    or next_task.approval_hash is not None
+                    or next_task.approval_token is not None
+                )
                 errors.append(str(auth_err))
-                if strict_approval:
+                if strict_approval or has_tampered_approval:
                     raise
                 stopped_for_approval = True
                 if plan.goal.status == GoalStatus.RUNNING:
@@ -543,6 +578,10 @@ class ExecutionSupervisor:
                 break
             except Exception as exc:
                 clean_msg = redact_secrets(str(exc)) or type(exc).__name__
+                if not plan.verify_integrity():
+                    raise GoalAuthorizationError(
+                        f"Integridad o vínculo de aprobación comprometidos en el plan '{plan.plan_id}': {clean_msg}"
+                    ) from exc
                 if next_task.retry_count < min(next_task.max_retries, plan.limits.max_retries):
                     next_task.schedule_retry(clean_msg)
                     plan.record_event(
@@ -642,16 +681,11 @@ class ExecutionSupervisor:
                 f"Integridad del plan '{plan.plan_id}' invalidada tras revalidar '{task.task_id}'."
             )
 
-        if task.requires_approval:
-            if not task.approval_granted or not isinstance(task.approval_hash, str) or not task.approval_hash.strip():
-                raise GoalAuthorizationError(
-                    f"La subtarea sensible '{task.task_id}' requiere aprobación explícita previa vinculada al plan."
-                )
-            if plan.approval_bound_hash is not None and task.approval_hash != plan.approval_bound_hash:
-                raise GoalAuthorizationError(
-                    f"El hash de aprobación de '{task.task_id}' no coincide con el plan vigente; "
-                    "se rechaza reutilizar una aprobación fuera de contexto."
-                )
+        self._enforce_task_approval_binding(
+            plan,
+            task,
+            require_approval=selection.requires_approval,
+        )
 
         if task.status == TaskStatus.PENDING:
             if task.requires_approval and not task.approval_granted:
@@ -717,6 +751,10 @@ class ExecutionSupervisor:
             evidence=evidence,
             untrusted_envelope=envelope,
         )
+        if not plan.verify_integrity():
+            raise GoalAuthorizationError(
+                f"Integridad del plan '{plan.plan_id}' comprometida durante la ejecución de '{task.task_id}'."
+            )
         plan.record_event(
             "task_completed",
             f"Subtarea '{task.task_id}' completada con evidencia verificable.",
@@ -990,13 +1028,15 @@ class ExecutionSupervisor:
         task: GoalTask,
         skill_instance: Any,
         *,
-        registry: Optional[ToolRegistry] = None,
+        registry: Optional[Any] = None,
     ) -> bool:
         """Delega la detección de mutación de archivos en disco en `ToolRegistry` (sin listas duplicadas)."""
         meta = task.metadata if isinstance(task.metadata, Mapping) else {}
         if bool(meta.get("modifies_files")) or bool(meta.get("use_chain_orchestrator")):
             return True
-        active_reg = registry or ToolRegistry.default_core_registry()
+        if registry is not None and not isinstance(registry, ToolRegistry):
+            return True
+        active_reg = registry if isinstance(registry, ToolRegistry) else ToolRegistry.default_core_registry()
         return SkillManager._is_file_mutating_skill(
             task.skill_name or "",
             skill_instance,
@@ -1010,15 +1050,17 @@ class ExecutionSupervisor:
         upstream_outputs: dict[str, dict[str, Any]],
     ) -> dict[str, Any]:
         """Valida en tiempo real contra `ToolRegistry` y ejecuta exclusivamente vía `SkillManager`."""
+        from src.runtime.readiness import is_mutable_skill_call, resolve_effective_tool_registry
+
         assert task.skill_name is not None
         params = dict(task.skill_params)
-        registry = self.skill_manager.tool_registry
+        eff_reg = resolve_effective_tool_registry(self.skill_manager)
         skills_map = getattr(self.skill_manager, "skills", {})
         skill_instance = skills_map.get(task.skill_name) if isinstance(skills_map, Mapping) else None
 
         # 1. Guardia de modo privado contra escritura/exportación en disco (incluyendo wrappers y ciclos).
         if self._is_private_active() and self._is_file_mutating_skill(
-            task, skill_instance, registry=registry
+            task, skill_instance, registry=eff_reg
         ):
             raise GoalPolicyViolationError(
                 f"Operación de escritura en disco mediante '{task.skill_name}' bloqueada durante el modo privado "
@@ -1028,8 +1070,6 @@ class ExecutionSupervisor:
         # 2. Guardia de disponibilidad del runtime (N9.1 RuntimeReadiness + clasificación ToolRegistry).
         mutable_ok, block_reason = self._check_mutable_allowed()
         if not mutable_ok:
-            from src.runtime.readiness import is_mutable_skill_call
-
             meta = task.metadata if isinstance(task.metadata, Mapping) else {}
             if (
                 task.risk_category == TaskRiskCategory.SENSITIVE_OPERATION
@@ -1039,7 +1079,7 @@ class ExecutionSupervisor:
                     task.skill_name,
                     params,
                     skill_instance,
-                    registry=registry,
+                    registry=eff_reg,
                 )
             ):
                 raise GoalPolicyViolationError(
@@ -1047,7 +1087,12 @@ class ExecutionSupervisor:
                     or f"Operación mutable '{task.skill_name}' bloqueada porque N5 se encuentra en estado BLOCKED."
                 )
 
-        # 3. Verificación inmediata de existencia, declaración en ToolRegistry e identidad positiva.
+        # 3. Verificación inmediata de registro válido, existencia, declaración en ToolRegistry e identidad positiva.
+        if eff_reg is not None and not isinstance(eff_reg, ToolRegistry):
+            raise GoalPolicyViolationError(
+                "Ejecución rechazada: el ToolRegistry asociado a SkillManager es inválido o no confiable."
+            )
+        registry = eff_reg if isinstance(eff_reg, ToolRegistry) else ToolRegistry.default_core_registry()
         defn = registry.get(task.skill_name)
         if skill_instance is None or defn is None:
             raise GoalPolicyViolationError(
@@ -1185,19 +1230,20 @@ class ExecutionSupervisor:
                 f"{'; '.join(validation.errors)}"
             )
 
+        if not plan.verify_integrity():
+            raise GoalAuthorizationError(
+                f"Integridad del plan '{plan.plan_id}' comprometida antes de despachar '{defn.tool_id}'."
+            )
         needs_approval = (
             defn.requires_approval_by_default
             or validation.effective_risk == ToolRiskLevel.SENSITIVE_OPERATION
             or task.requires_approval
         )
-        if needs_approval and (
-            not task.approval_granted
-            or not isinstance(task.approval_hash, str)
-            or not task.approval_hash.strip()
-        ):
-            raise GoalAuthorizationError(
-                f"La operación sensible '{defn.tool_id}' no cuenta con aprobación explícita vinculada al plan."
-            )
+        self._enforce_task_approval_binding(
+            plan,
+            task,
+            require_approval=needs_approval,
+        )
 
         # 6. Ejecución exclusivamente a través de `SkillManager` (cero invocaciones directas `skill.execute()`).
         custom_envelope_override = (
@@ -1283,17 +1329,24 @@ class ExecutionSupervisor:
                 "No es posible modificar archivos sin una instancia activa de ChainOrchestrator y PolicyEngine."
             )
 
-        if not task.approval_granted or not isinstance(task.approval_hash, str) or not task.approval_hash.strip():
+        if not plan.verify_integrity():
             raise GoalAuthorizationError(
-                f"La subtarea '{task.task_id}' requiere aprobación explícita vinculada al plan antes de iniciar ChainOrchestrator."
+                f"Integridad del plan '{plan.plan_id}' comprometida antes de iniciar ChainOrchestrator en '{task.task_id}'."
             )
-        if plan.approval_bound_hash is not None and task.approval_hash != plan.approval_bound_hash:
-            raise GoalAuthorizationError(
-                f"El hash de aprobación en '{task.task_id}' no coincide con el plan actual; "
-                "no se permite reutilizar aprobaciones fuera de su contexto."
-            )
+        self._enforce_task_approval_binding(
+            plan,
+            task,
+            require_approval=True,
+        )
 
-        registry = self.skill_manager.tool_registry
+        from src.runtime.readiness import resolve_effective_tool_registry
+
+        eff_reg = resolve_effective_tool_registry(self.skill_manager)
+        if eff_reg is not None and not isinstance(eff_reg, ToolRegistry):
+            raise GoalPolicyViolationError(
+                "Ejecución rechazada antes de iniciar ChainOrchestrator: ToolRegistry inválido en SkillManager."
+            )
+        registry = eff_reg if isinstance(eff_reg, ToolRegistry) else ToolRegistry.default_core_registry()
         meta = dict(task.metadata or {})
         params = dict(task.skill_params or {})
 
@@ -1596,7 +1649,7 @@ class ExecutionSupervisor:
         plan.tasks.extend(candidate_tasks)
         plan.replan_count += 1
         plan.version += 1
-        plan.approval_bound_hash = None
+        plan.invalidate_unbound_approvals()
         plan.refresh_hash()
 
         preserved_completed = [

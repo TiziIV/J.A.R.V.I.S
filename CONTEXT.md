@@ -1860,3 +1860,49 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
 
 - **Observación informativa fuera de alcance (fase N5 cerrada):** `ChainOrchestrator` (`src/brain/chain_orchestrator.py:1894`) mantiene la llamada histórica tolerante `sys_skill.execute(metric="todo")` protegida por `try/except` para telemetría opcional de hardware; no elude `ToolRegistry` ni `RuntimeReadiness` y no requiere reabrir N5.
 - **Estado de N9.1 / Tarea 2 (`ToolRegistry` SSOT):** Bloques A, B1, B2 y B3 completados y verificados con suite global íntegra (`759/759 OK`). `IntentRouter.analyze_intent()` continúa desconectado de `BrainManager.process_turn()` y el inicio de N9.2 permanece pendiente de instrucción explícita.
+
+---
+
+## Fase N9.1 / Tarea 2 — Remediación F01 + F02 (Auditoría Argon)
+
+### 1. Hallazgos Corregidos y Estado de Archivos
+
+- Base auditada por Antigravity Argon: commit `69525f2ace8e8041ff88df2179b9eb45784fb481` (`APROBADO CON OBSERVACIONES`). Prompt exacto registrado en `prompts_history.txt` (excluido de Git).
+- **Remediación F01 (`MEDIUM`) — Vínculo criptográfico obligatorio de aprobaciones N6 (`src/brain/goal_models.py`, `src/brain/goal_supervisor.py`):**
+  - Centralizada la verificación `GoalPlan.validate_task_approval_binding(task)` con `_is_nonempty_exact_hash()`: toda tarea sensible o marcada como aprobada exige simultáneamente `plan_hash` vigente válido, `approval_bound_hash` string no vacío sin espacios ambiguos igual a `compute_plan_hash()`, `task.approval_granted is True` y `task.approval_hash == plan.approval_bound_hash`.
+  - `GoalPlan.verify_integrity()` aplica la validación tanto en memoria como al restaurar desde persistencia (`GoalPlan.from_dict()`), rechazando con `GoalPersistenceError` planes restaurados con `approval_bound_hash=None`/`""`, hashes falsos, `TaskStatus.APPROVED` sin `approval_granted=True` o metadatos de aprobación huérfanos.
+  - `GoalPlan.bind_approval()` bloquea cualquier intento de "lavar" o vincular a posteriori tareas no terminales con aprobaciones preforjadas o desvinculadas, manteniendo soporte para aprobaciones incrementales legítimas sobre un plan inalterado.
+  - Añadidos `GoalTask.revoke_approval()` y `GoalPlan.invalidate_unbound_approvals()`, invocados en `ExecutionSupervisor._attempt_replan()` para invalidar aprobaciones pendientes cuando una replanificación legítima modifica la estructura del plan (conservando intacta la evidencia histórica de tareas ya terminales).
+  - `ExecutionSupervisor._enforce_task_approval_binding()` se ejecuta antes de despachar cualquier tarea en `execute_single_task()`, `_execute_registered_skill()` y `_execute_via_chain_orchestrator()`, y `execute_plan()` falla cerrado con `GoalAuthorizationError` ante manipulaciones de aprobación incluso cuando `strict_approval=False`. N5 (`ChainOrchestrator` + `PolicyEngine`) conserva su autoridad exclusiva e independiente.
+- **Remediación F02 (`LOW`) — Propagación consistente y fail-closed del `ToolRegistry` efectivo (`src/runtime/readiness.py`, `src/runtime/__init__.py`, `main.py`, `src/brain/brain_manager.py`, `src/tools/skill_manager.py`, `src/brain/goal_skill_selector.py`, `src/brain/goal_supervisor.py`):**
+  - Añadidos `resolve_effective_tool_registry(skill_manager)` y `bind_readiness_guards(brain_manager, readiness, skill_manager=...)` en `src/runtime/readiness.py`.
+  - `main._bind_readiness_guards()` delega en `bind_readiness_guards()` y evita sobrescribir de forma inconsistente una guarda previamente asociada al mismo `(readiness, skill_manager)`.
+  - `BrainManager.intent_router` y `BrainManager.process_turn` propagan y sincronizan el `ToolRegistry` efectivo de `self.skill_manager`.
+  - `SkillManager`, `GoalSkillSelector`, `GoalSupervisor`, `BrainManager` e `inspect_and_recover_n5` rechazan de forma cerrada cualquier `_registry` / `tool_registry` corrupto, `None` explícito en propiedad `tool_registry`, objeto de tipo incorrecto o excepción de acceso, sin degradar a un fallback permisivo.
+  - Ajustado `test_37_b3_classification_exception_fails_closed_without_executing_skill` en `tests/test_runtime_readiness_n9_1.py` para verificar el fallo cerrado tanto en `_DEFAULT_TOOL_REGISTRY` como en el `bm.skill_manager.tool_registry` efectivo.
+
+### 2. Verificaciones Realmente Ejecutadas
+
+- **Compilación (`py_compile` con `python -B`):** los 10 archivos modificados/creados -> **OK (código 0)**.
+- **Inspección estática / AST y `git diff --check`:** ausencia verificada por AST de llamadas directas `execute`/`execute_with_envelope` y del patrón condicional antiguo en `src/brain/goal_supervisor.py`; `git diff --check` -> **OK (0 advertencias)**.
+- **Nueva suite adversarial `tests.test_tool_registry_argon_f01_f02`:** **16/16 OK** (10 escenarios adversariales F01 incluyendo reproducción exacta del exploit `forged_approved.md` sin efectos laterales + 6 escenarios F02 de propagación y bloqueo fail-closed).
+- **Matriz dirigida N5–N9.1 y `ToolRegistry` (20 suites):** **534/534 OK** (`test_tool_registry_argon_f01_f02` 16/16, `test_tool_registry` 17/17, `test_tool_registry_b1` 14/14, `test_tool_registry_b2` 12/12, `test_tool_registry_b3` 12/12, `test_runtime_readiness_n9_1` 38/38, `test_goal_engine` 27/27, `test_intent_router_chaos` 34/34, `test_document_export_skill` 41/41, `test_context_awareness_n7` 31/31, `test_memory_n8_audit_remediation` 20/20, `test_memory_n8_capture_and_rollback` 8/8, `test_memory_n8_consultative_n6` 7/7, `test_memory_n8_lifecycle` 10/10, `test_file_editor_and_chain` 82/82, `test_transaction_recovery` 24/24, `test_brain_deliberation` 29/29, `test_llm_routing` 5/5, `test_codex_integration` 18/18, `test_all_skills_exhaustive` 89/89).
+- **Ejecución global aislada del repositorio (`tests/test_*.py`):**
+  - Archivos descubiertos: **41**
+  - Archivos ejecutados: **40**
+  - Archivos excluidos: **1** (`tests/test_logger.py`, excluido justificadamente porque inspecciona y escribe directamente sobre `<repo>/jarvis_system.log` real).
+  - Resultado sobre los 40 módulos ejecutados: **772/772 pruebas aprobadas** (`ran=772, passed=772, failures=0, errors=0, skipped=0`).
+- **Integridad verificada de datos y logs reales (antes == después):**
+  - `data/memory_store.json`: `1.218` bytes, SHA-256 `83640EAADFF5E33FEB9126F6EEBB9F7960F924F01BB3A1968468014223341222` (intacto).
+  - `data/file_editor_audit.jsonl`: `283.090` bytes, SHA-256 `A556ADF1E3446DC23EBDD544E873B9623803D772FC273595B59DAC27BADDA139` (intacto).
+  - `jarvis_system.log`: `265.311` bytes, SHA-256 `D648B20578E9C1B18C9DF2CB61495F37C9F259461F2BE04916A2E60A915084CF` (intacto).
+  - `data/experiences.db`, `data/goals/` y `data/transactions/`: inexistentes (`False`).
+- **Publicación Git:** commit de remediación F01 + F02 auditado con `GitSafetyGuard` (sin archivos sensibles ni secretos en `git diff --cached`) y publicado en `origin/main` sobre la base `69525f2ace8e8041ff88df2179b9eb45784fb481`.
+
+### 3. Estado de N9.1 / Tarea 2 y Deuda Técnica Restante (Fuera de Alcance)
+
+- **Estado de N9.1 / Tarea 2 (`ToolRegistry` SSOT):** Bloques A, B1, B2, B3 y remediación de seguridad F01 + F02 completados y validados.
+- **Pendientes explícitamente excluidos por alcance (no bloqueantes):**
+  - **F03 (`LOW`):** sobre-restricción conservadora de `requires_approval_by_default` en N6 para lecturas de herramientas híbridas (`file_editor(read/discover)`, `clipboard_manager(leer)`) y bloqueo conservador de `file_editor(read)` en modo privado mediante `_is_file_mutating_skill`.
+  - **F04 (`INFO`):** documentación adicional explícita de que `is_mutable_skill_call()` clasifica mutabilidad por herramienta/acción/identidad y no reemplaza la validación completa de esquema `validate_call(..., strict_unknown_keys=True)`.
+  - **Observaciones informativas previas:** llamada histórica tolerante `sys_skill.execute(metric="todo")` en `src/brain/chain_orchestrator.py:1894` (fase N5 cerrada), stubs huérfanos sin importadores (`src/agent.py`, `src/tools/system_tools.py`) y método no invocado `WebDocumentConverter.export()`.

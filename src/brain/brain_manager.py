@@ -331,15 +331,58 @@ class BrainManager:
 
     @property
     def intent_router(self) -> Optional[IntentRouter]:
-        if self._intent_router is None and self.skill_manager is not None:
+        if self.skill_manager is None:
+            return self._intent_router
+
+        from src.runtime.readiness import resolve_effective_tool_registry
+        from src.tools.tool_registry import ToolRegistry
+
+        eff_reg = resolve_effective_tool_registry(self.skill_manager)
+        is_valid_reg = eff_reg is None or isinstance(eff_reg, ToolRegistry)
+
+        if self._intent_router is None:
             # No forzamos la carga de Ollama/Gemini solo para construir el enrutador de manifiestos:
             # detect_local_skill() solo inspecciona el catálogo de herramientas.
+            if not is_valid_reg:
+                self._intent_router = IntentRouter(
+                    llm=self._ollama,  # type: ignore[arg-type]
+                    tools=[],
+                    memory=self.memory,
+                    fallback_llm=self._gemini,
+                )
+            else:
+                manifest = (
+                    self.skill_manager.get_skills_manifest()
+                    if hasattr(self.skill_manager, "get_skills_manifest")
+                    else []
+                )
+                self._intent_router = IntentRouter(
+                    llm=self._ollama,  # type: ignore[arg-type]
+                    tools=manifest,
+                    memory=self.memory,
+                    fallback_llm=self._gemini,
+                    registry=eff_reg,
+                )
+            self._intent_router_auto = True
+            self._intent_router_registry = eff_reg
+        elif (
+            getattr(self, "_intent_router_auto", False)
+            and is_valid_reg
+            and getattr(self, "_intent_router_registry", None) is not eff_reg
+        ):
+            manifest = (
+                self.skill_manager.get_skills_manifest()
+                if hasattr(self.skill_manager, "get_skills_manifest")
+                else []
+            )
             self._intent_router = IntentRouter(
                 llm=self._ollama,  # type: ignore[arg-type]
-                tools=self.skill_manager.get_skills_manifest(),
+                tools=manifest,
                 memory=self.memory,
                 fallback_llm=self._gemini,
+                registry=eff_reg,
             )
+            self._intent_router_registry = eff_reg
         return self._intent_router
 
     # ------------------------------------------------------------------
@@ -1394,16 +1437,42 @@ class BrainManager:
                 else:
                     tool_name = str(local_decision.get("tool_name") or "")
                     params = local_decision.get("parameters") or {}
+                    from src.runtime.readiness import (
+                        is_mutable_skill_call,
+                        resolve_effective_tool_registry,
+                    )
+                    from src.tools.tool_registry import ToolRegistry
+
+                    eff_reg = resolve_effective_tool_registry(self.skill_manager)
+                    if eff_reg is not None and not isinstance(eff_reg, ToolRegistry):
+                        blocked_msg = (
+                            f"Ejecución local de '{tool_name}' bloqueada (fail-closed): "
+                            "el ToolRegistry asociado a SkillManager es inválido."
+                        )
+                        if self.memory is not None:
+                            self.memory.add_message("assistant", blocked_msg)
+                        return TurnResult(
+                            response=blocked_msg,
+                            global_mode=self.global_mode,
+                            effective_mode=self.effective_mode,
+                            final_provider="Skill Local",
+                            effective_model=None,
+                            selection_source="RUNTIME_READINESS_BLOCK",
+                            selection_reason="Bloqueo fail-closed por ToolRegistry inválido en SkillManager.",
+                            skill_name=tool_name,
+                            skill_class=skill_class,
+                            diagnostic_line=diag,
+                            is_error=True,
+                        )
+
                     mutable_ok, block_reason = self._check_mutable_allowed()
                     if not mutable_ok:
-                        from src.runtime.readiness import is_mutable_skill_call
-
                         skill_inst = (
                             self.skill_manager.skills.get(tool_name)
                             if hasattr(self.skill_manager, "skills")
                             else None
                         )
-                        if is_mutable_skill_call(tool_name, params, skill_inst):
+                        if is_mutable_skill_call(tool_name, params, skill_inst, registry=eff_reg):
                             blocked_msg = (
                                 block_reason
                                 or f"Operación mutable '{tool_name}' bloqueada porque N5 está en estado BLOCKED."

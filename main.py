@@ -40,6 +40,7 @@ from src.runtime.readiness import (
     RuntimeReadiness,
     StartupInspectionResult,
     SubsystemReadiness,
+    bind_readiness_guards,
     evaluate_runtime_startup,
     inspect_n8_db_file,
     is_mutable_skill_call,
@@ -149,17 +150,8 @@ def _resolve_existing_n8_db_path(
 
 
 def _bind_readiness_guards(brain_manager: BrainManager, readiness: RuntimeReadiness) -> None:
-    """Conecta `RuntimeReadiness` en `BrainManager` y la guarda fail-closed en `SkillManager`."""
-    if hasattr(brain_manager, "set_runtime_readiness"):
-        brain_manager.set_runtime_readiness(readiness)
-    skill_mgr = getattr(brain_manager, "skill_manager", None)
-    if skill_mgr is not None and hasattr(skill_mgr, "set_mutation_guard"):
-        def _mutation_guard(skill_name: str, params: dict[str, Any], skill_inst: Any) -> tuple[bool, Optional[str]]:
-            if not readiness.allow_mutable_operations and is_mutable_skill_call(skill_name, params, skill_inst):
-                return False, readiness.mutation_block_reason()
-            return True, None
-
-        skill_mgr.set_mutation_guard(_mutation_guard)
+    """Conecta `RuntimeReadiness` y la guarda fail-closed conservando el `ToolRegistry` efectivo."""
+    bind_readiness_guards(brain_manager, readiness)
 
 
 def prepare_runtime_startup(

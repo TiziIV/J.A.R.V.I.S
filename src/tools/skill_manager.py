@@ -100,8 +100,17 @@ class SkillManager:
     def _get_registry(self) -> ToolRegistry:
         """Obtiene el `ToolRegistry` activo incluso si no se ejecutó `__init__` (`__new__`).
 
-        Nota de seguridad: jamás relaja `verify_instance_identity` ni consulta `JARVIS_ENV`.
+        Nota de seguridad (F02): si `_registry` fue corrompido con un objeto que no es
+        `ToolRegistry` (distinto de `None`), falla cerrado con `TypeError` en lugar de
+        sustituirlo silenciosamente por el registro por defecto.
         """
+        inst_dict = getattr(self, "__dict__", None)
+        if isinstance(inst_dict, Mapping) and "_registry" in inst_dict:
+            raw_reg = inst_dict["_registry"]
+            if raw_reg is not None and not isinstance(raw_reg, ToolRegistry):
+                raise TypeError(
+                    f"ToolRegistry inválido en SkillManager: se encontró {type(raw_reg).__name__}."
+                )
         reg = getattr(self, "_registry", None)
         if isinstance(reg, ToolRegistry):
             return reg
@@ -274,7 +283,10 @@ class SkillManager:
           se omite del manifiesto para no anunciarla como herramienta core verificada.
         - Para skills dinámicas legítimas (no core), devuelve una copia desacoplada de sus metadatos.
         """
-        registry = self._get_registry()
+        try:
+            registry = self._get_registry()
+        except Exception:
+            return []
         skills_dict = getattr(self, "skills", None)
         if not isinstance(skills_dict, Mapping):
             return []
@@ -319,7 +331,12 @@ class SkillManager:
         registry: Optional[ToolRegistry] = None,
     ) -> bool:
         """Detecta skills que escriben o editan archivos en disco (incluyendo wrappers y ciclos)."""
-        active_reg = registry or ToolRegistry.default_core_registry()
+        if registry is None:
+            active_reg = ToolRegistry.default_core_registry()
+        elif isinstance(registry, ToolRegistry):
+            active_reg = registry
+        else:
+            return True
         defn = active_reg.get(skill_name)
         if defn is not None:
             if defn.default_mutability == MutabilityScope.DISK_FILES:
@@ -499,7 +516,20 @@ class SkillManager:
             )
 
         skill_instance = skills_dict[skill_name]
-        registry = self._get_registry()
+        try:
+            registry = self._get_registry()
+        except Exception as exc:
+            return (
+                None,
+                {},
+                f"Error: Acción rechazada en '{skill_name}': registro ToolRegistry inválido ({type(exc).__name__}).",
+            )
+        if not isinstance(registry, ToolRegistry):
+            return (
+                None,
+                {},
+                f"Error: Acción rechazada en '{skill_name}': registro ToolRegistry inválido.",
+            )
         private_mode = self.is_private_mode
 
         if private_mode and self._is_file_mutating_skill(skill_name, skill_instance, registry=registry):
@@ -672,7 +702,18 @@ class SkillManager:
             )
 
         skill_instance = skills_dict[skill_name]
-        registry = self._get_registry()
+        try:
+            registry = self._get_registry()
+        except Exception as exc:
+            return (
+                f"Error: Acción rechazada en '{skill_name}': registro ToolRegistry inválido ({type(exc).__name__}).",
+                None,
+            )
+        if not isinstance(registry, ToolRegistry):
+            return (
+                f"Error: Acción rechazada en '{skill_name}': registro ToolRegistry inválido.",
+                None,
+            )
         private_mode = self.is_private_mode
 
         if private_mode and self._is_file_mutating_skill(skill_name, skill_instance, registry=registry):

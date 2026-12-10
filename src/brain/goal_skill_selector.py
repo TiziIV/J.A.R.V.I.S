@@ -77,8 +77,17 @@ class GoalSkillSelector:
         self.skill_manager: SkillManager = skill_manager or SkillManager()
 
     def _get_registry(self) -> ToolRegistry:
-        """Obtiene el `ToolRegistry` activo del `SkillManager` de forma segura ante `__new__`."""
-        return self.skill_manager.tool_registry
+        """Obtiene y valida el `ToolRegistry` efectivo del `SkillManager` (fail-closed)."""
+        from src.runtime.readiness import resolve_effective_tool_registry
+
+        eff_reg = resolve_effective_tool_registry(self.skill_manager)
+        if eff_reg is None:
+            return ToolRegistry.default_core_registry()
+        if isinstance(eff_reg, ToolRegistry):
+            return eff_reg
+        raise GoalPolicyViolationError(
+            "El ToolRegistry asociado a SkillManager es inválido o de tipo no confiable."
+        )
 
     def _get_skills_map(self) -> Mapping[str, Any]:
         """Devuelve el diccionario de instancias registradas en `SkillManager`."""
@@ -93,7 +102,10 @@ class GoalSkillSelector:
         skills_map = self._get_skills_map()
         if clean_name not in skills_map:
             return False
-        registry = self._get_registry()
+        try:
+            registry = self._get_registry()
+        except Exception:
+            return False
         defn = registry.get(clean_name)
         if defn is None:
             return False
@@ -153,7 +165,14 @@ class GoalSkillSelector:
                 allowed_channels=frozenset(),
             )
         clean_name = skill_name.strip()
-        registry = self._get_registry()
+        try:
+            registry = self._get_registry()
+        except Exception:
+            return ToolCallClassification(
+                risk_level=ToolRiskLevel.SENSITIVE_OPERATION,
+                mutability=MutabilityScope.DISK_FILES,
+                allowed_channels=frozenset(),
+            )
         skills_map = self._get_skills_map()
         skill_inst = skills_map.get(clean_name)
 

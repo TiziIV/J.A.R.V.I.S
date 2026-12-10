@@ -61,6 +61,103 @@ _RECOVERABLE_N5_STATES: frozenset[str] = frozenset(
 # Instancia canónica compartida de `ToolRegistry` (solo stdlib, cero carga perezosa rota).
 _DEFAULT_TOOL_REGISTRY: ToolRegistry = ToolRegistry.default_core_registry()
 
+# Centinela opaco devuelto cuando un `SkillManager` o doble presenta un registro corrupto
+# o de tipo inválido; garantiza bloqueo fail-closed en `is_mutable_skill_call()` y consumidores.
+_INVALID_TOOL_REGISTRY_SENTINEL: Any = object()
+
+
+def resolve_effective_tool_registry(skill_manager: Optional[Any]) -> Any:
+    """Resuelve el `ToolRegistry` efectivo asociado a `skill_manager` sin fallback permisivo.
+
+    Reglas fail-closed (N9.1 / Tarea 2 — F02):
+    - `skill_manager is None` o stub mínimo sin atributos `_registry` / `tool_registry` -> `None`
+      (los clasificadores aplican `_DEFAULT_TOOL_REGISTRY`).
+    - Instancia válida con `tool_registry` de tipo `ToolRegistry` -> retorna ese registro.
+    - Atributo `_registry` o `tool_registry` corrupto, `None` explícito en `tool_registry`, tipo
+      arbitrario o excepción al acceder -> retorna `_INVALID_TOOL_REGISTRY_SENTINEL` (no-`ToolRegistry`),
+      obligando a que toda clasificación o ejecución falle cerrada.
+    """
+    if skill_manager is None:
+        return None
+
+    inst_dict = getattr(skill_manager, "__dict__", None)
+    if isinstance(inst_dict, Mapping) and "_registry" in inst_dict:
+        raw_priv = inst_dict["_registry"]
+        if raw_priv is not None and not isinstance(raw_priv, ToolRegistry):
+            return _INVALID_TOOL_REGISTRY_SENTINEL
+
+    try:
+        has_prop = hasattr(skill_manager, "tool_registry")
+    except Exception:
+        return _INVALID_TOOL_REGISTRY_SENTINEL
+
+    if not has_prop:
+        return None
+
+    try:
+        mgr_reg = getattr(skill_manager, "tool_registry")
+    except Exception:
+        return _INVALID_TOOL_REGISTRY_SENTINEL
+
+    if isinstance(mgr_reg, ToolRegistry):
+        return mgr_reg
+    return _INVALID_TOOL_REGISTRY_SENTINEL
+
+
+def bind_readiness_guards(
+    brain_manager: Optional[Any],
+    readiness: RuntimeReadiness,
+    *,
+    skill_manager: Optional[Any] = None,
+) -> None:
+    """Conecta `RuntimeReadiness` en `BrainManager` y la guarda canónica en `SkillManager`.
+
+    Evita sobrescribir un guard previamente asociado al mismo `(readiness, skill_manager)` y
+    propaga siempre el `ToolRegistry` efectivo validado del `SkillManager`.
+    """
+    if brain_manager is not None and hasattr(brain_manager, "set_runtime_readiness"):
+        brain_manager.set_runtime_readiness(readiness)
+
+    skill_mgr = (
+        skill_manager
+        if skill_manager is not None
+        else (getattr(brain_manager, "skill_manager", None) if brain_manager is not None else None)
+    )
+    if skill_mgr is None or not hasattr(skill_mgr, "set_mutation_guard"):
+        return
+
+    existing_guard = getattr(skill_mgr, "_mutation_guard", None)
+    if (
+        callable(existing_guard)
+        and getattr(existing_guard, "_bound_readiness", None) is readiness
+        and getattr(existing_guard, "_bound_skill_manager", None) is skill_mgr
+    ):
+        return
+
+    def _mutation_guard(
+        skill_name: str,
+        params: Mapping[str, Any],
+        skill_inst: Any,
+    ) -> tuple[bool, Optional[str]]:
+        eff_registry = resolve_effective_tool_registry(skill_mgr)
+        if eff_registry is _INVALID_TOOL_REGISTRY_SENTINEL:
+            return (
+                False,
+                "Ejecución bloqueada (fail-closed): el ToolRegistry asociado a SkillManager es inválido.",
+            )
+        if not readiness.allow_mutable_operations and is_mutable_skill_call(
+            skill_name,
+            params,
+            skill_inst,
+            registry=eff_registry,
+        ):
+            return False, readiness.mutation_block_reason()
+        return True, None
+
+    setattr(_mutation_guard, "_bound_readiness", readiness)
+    setattr(_mutation_guard, "_bound_skill_manager", skill_mgr)
+    skill_mgr.set_mutation_guard(_mutation_guard)
+
 
 def _utc_now_iso() -> str:
     """Devuelve marca temporal UTC en formato ISO-8601."""
@@ -624,10 +721,16 @@ def inspect_and_recover_n5(
                 resolved_editor = file_editor
                 if resolved_editor is None and skill_manager is not None and hasattr(skill_manager, "skills"):
                     candidate_editor = skill_manager.skills.get("file_editor")
-                    mgr_reg = getattr(skill_manager, "tool_registry", None)
-                    check_reg = mgr_reg if isinstance(mgr_reg, ToolRegistry) else _DEFAULT_TOOL_REGISTRY
-                    if candidate_editor is not None and check_reg.verify_instance_identity(
-                        "file_editor", candidate_editor
+                    eff_reg = resolve_effective_tool_registry(skill_manager)
+                    check_reg = (
+                        eff_reg
+                        if isinstance(eff_reg, ToolRegistry)
+                        else (_DEFAULT_TOOL_REGISTRY if eff_reg is None else None)
+                    )
+                    if (
+                        candidate_editor is not None
+                        and check_reg is not None
+                        and check_reg.verify_instance_identity("file_editor", candidate_editor)
                     ):
                         resolved_editor = candidate_editor
                 if resolved_editor is None:
@@ -1172,22 +1275,7 @@ def evaluate_runtime_startup(
     )
 
     # 3. Cableado efectivo de guardas sobre BrainManager y SkillManager
-    if brain_manager is not None and hasattr(brain_manager, "set_runtime_readiness"):
-        brain_manager.set_runtime_readiness(readiness)
-
-    if skill_mgr is not None and hasattr(skill_mgr, "set_mutation_guard"):
-        def _mutation_guard(skill_name: str, params: Mapping[str, Any], skill_inst: Any) -> tuple[bool, Optional[str]]:
-            mgr_registry = getattr(skill_mgr, "tool_registry", None)
-            if not readiness.allow_mutable_operations and is_mutable_skill_call(
-                skill_name,
-                params,
-                skill_inst,
-                registry=mgr_registry if isinstance(mgr_registry, ToolRegistry) else None,
-            ):
-                return False, readiness.mutation_block_reason()
-            return True, None
-
-        skill_mgr.set_mutation_guard(_mutation_guard)
+    bind_readiness_guards(brain_manager, readiness, skill_manager=skill_mgr)
 
     notice = readiness.format_startup_notice()
     if notice:

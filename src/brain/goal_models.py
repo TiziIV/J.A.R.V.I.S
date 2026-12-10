@@ -257,6 +257,7 @@ ALLOWED_TASK_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
     TaskStatus.APPROVED: frozenset(
         {
             TaskStatus.RUNNING,
+            TaskStatus.REQUIRES_APPROVAL,
             TaskStatus.BLOCKED,
             TaskStatus.SKIPPED,
             TaskStatus.FAILED,
@@ -636,6 +637,21 @@ class GoalTask:
                 self.transition_to(TaskStatus.REQUIRES_APPROVAL)
             self.transition_to(TaskStatus.APPROVED)
 
+    def revoke_approval(self) -> None:
+        """Invalida cualquier aprobación previa de la tarea cuando cambia el contenido del plan.
+
+        Una aprobación otorgada sobre una versión anterior del plan no puede reutilizarse
+        si las subtareas o parámetros cambian (por ejemplo, tras una replanificación).
+        """
+        self.approval_granted = False
+        self.approval_token = None
+        self.approval_hash = None
+        if self._status not in TERMINAL_TASK_STATUSES:
+            if self._status == TaskStatus.APPROVED or (
+                self.requires_approval and self._status == TaskStatus.READY
+            ):
+                self.transition_to(TaskStatus.REQUIRES_APPROVAL)
+
     def mark_completed(
         self,
         *,
@@ -999,6 +1015,11 @@ class ReplanDecision:
         )
 
 
+def _is_nonempty_exact_hash(value: Any) -> bool:
+    """Verifica que un hash sea un `str` no vacío y sin espacios envolventes ambiguos."""
+    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+
+
 @dataclass
 class GoalPlan:
     """Plan estructurado, verificable y versionado que vincula un `Goal` con sus `GoalTask`."""
@@ -1048,17 +1069,152 @@ class GoalPlan:
         self.updated_at = utc_now_iso()
         return self.plan_hash
 
+    def invalidate_unbound_approvals(self) -> None:
+        """Revoca el vínculo del plan y cualquier aprobación pendiente cuando el plan cambia.
+
+        Las tareas ya terminales (`COMPLETED`/`FAILED`/`CANCELLED`/`SKIPPED`) conservan su
+        evidencia histórica inmutable y nunca pueden reejecutarse; toda tarea no terminal
+        pierde su aprobación para exigir confirmación explícita sobre el nuevo `plan_hash`.
+        """
+        self.approval_bound_hash = None
+        for task in self.tasks:
+            if task.status in TERMINAL_TASK_STATUSES:
+                continue
+            if (
+                task.approval_granted
+                or task.status == TaskStatus.APPROVED
+                or task.approval_hash is not None
+                or task.approval_token is not None
+            ):
+                task.revoke_approval()
+
+    def validate_task_approval_binding(
+        self,
+        task: GoalTask,
+        *,
+        current_hash: Optional[str] = None,
+    ) -> tuple[bool, Optional[str]]:
+        """Verifica de forma cerrada que una tarea aprobada esté vinculada al hash vigente del plan.
+
+        Garantiza que no se acepten `approval_bound_hash=None`, cadenas vacías, hashes forjados
+        ni planes modificados tras aprobar (remediación N9.1 / Tarea 2 — F01).
+        """
+        expected_hash = current_hash if current_hash is not None else self.compute_plan_hash()
+        if not _is_nonempty_exact_hash(self.plan_hash) or self.plan_hash != expected_hash:
+            return (
+                False,
+                f"Integridad estructural comprometida en el plan '{self.plan_id}': el hash del plan no coincide.",
+            )
+        if not _is_nonempty_exact_hash(self.approval_bound_hash):
+            return (
+                False,
+                f"La subtarea '{task.task_id}' no puede ejecutarse sin un 'approval_bound_hash' válido y explícito en el plan '{self.plan_id}'.",
+            )
+        if self.approval_bound_hash != expected_hash:
+            return (
+                False,
+                f"El vínculo 'approval_bound_hash' del plan '{self.plan_id}' no coincide con su hash estructural vigente.",
+            )
+        if task.approval_granted is not True:
+            return (
+                False,
+                f"La subtarea sensible '{task.task_id}' requiere aprobación explícita previa vinculada al plan.",
+            )
+        if not _is_nonempty_exact_hash(task.approval_hash):
+            return (
+                False,
+                f"La subtarea '{task.task_id}' carece de un 'approval_hash' válido vinculado al plan.",
+            )
+        if task.approval_hash != self.approval_bound_hash:
+            return (
+                False,
+                f"El hash de aprobación de '{task.task_id}' no coincide con el 'approval_bound_hash' vigente del plan '{self.plan_id}'; "
+                "se rechaza reutilizar o falsificar aprobaciones.",
+            )
+        return True, None
+
     def verify_integrity(self) -> bool:
-        """Comprueba que la estructura del plan coincida con `plan_hash` y con cualquier aprobación."""
+        """Comprueba que la estructura del plan coincida con `plan_hash` y con toda aprobación registrada."""
+        if not _is_nonempty_exact_hash(self.plan_hash):
+            return False
         current = self.compute_plan_hash()
         if current != self.plan_hash:
             return False
-        if self.approval_bound_hash is not None and current != self.approval_bound_hash:
-            return False
+        if self.approval_bound_hash is not None:
+            if not _is_nonempty_exact_hash(self.approval_bound_hash) or self.approval_bound_hash != current:
+                return False
+
+        for task in self.tasks:
+            # Estado APPROVED sin approval_granted=True o metadatos de aprobación huérfanos son inválidos.
+            if task.status == TaskStatus.APPROVED and task.approval_granted is not True:
+                return False
+            if task.approval_granted is not True and (
+                task.approval_hash is not None or task.approval_token is not None
+            ):
+                return False
+
+            if task.status not in TERMINAL_TASK_STATUSES:
+                if task.approval_granted or task.status == TaskStatus.APPROVED:
+                    ok, _ = self.validate_task_approval_binding(task, current_hash=current)
+                    if not ok:
+                        return False
+            else:
+                if (
+                    task.status == TaskStatus.COMPLETED
+                    and task.requires_approval
+                    and task.approval_granted is not True
+                ):
+                    return False
+                if task.approval_granted:
+                    if not _is_nonempty_exact_hash(task.approval_hash):
+                        return False
+                    if self.replan_count == 0:
+                        is_completed_n5_chain = (
+                            task.status == TaskStatus.COMPLETED
+                            and bool(task.chain_execution_id)
+                            and isinstance(task.execution_evidence, Mapping)
+                            and task.execution_evidence.get("kind") == "chain_orchestrator"
+                            and _is_nonempty_exact_hash(task.execution_evidence.get("approval_hash"))
+                            and task.approval_hash == task.execution_evidence.get("approval_hash")
+                        )
+                        if is_completed_n5_chain:
+                            if not _is_nonempty_exact_hash(self.approval_bound_hash) or self.approval_bound_hash != current:
+                                return False
+                        else:
+                            ok, _ = self.validate_task_approval_binding(task, current_hash=current)
+                            if not ok:
+                                return False
         return True
 
     def bind_approval(self) -> str:
-        """Fija el hash estructural actual como evidencia vinculante de la aprobación del usuario."""
+        """Fija el hash estructural actual como evidencia vinculante de la aprobación del usuario.
+
+        Seguridad (F01): rechaza vincular el plan si alguna tarea no terminal ya trae una
+        aprobación preforjada o huérfana no asociada previamente a este mismo hash inalterado.
+        """
+        computed = self.compute_plan_hash()
+        for task in self.tasks:
+            if task.status in TERMINAL_TASK_STATUSES:
+                continue
+            has_any_approval_state = (
+                task.approval_granted
+                or task.status == TaskStatus.APPROVED
+                or task.approval_hash is not None
+                or task.approval_token is not None
+            )
+            if has_any_approval_state:
+                already_validly_bound = (
+                    _is_nonempty_exact_hash(self.approval_bound_hash)
+                    and self.plan_hash == computed
+                    and self.approval_bound_hash == computed
+                    and task.approval_granted is True
+                    and task.approval_hash == self.approval_bound_hash
+                )
+                if not already_validly_bound:
+                    raise GoalAuthorizationError(
+                        f"No se permite vincular aprobación en el plan '{self.plan_id}': "
+                        f"la subtarea '{task.task_id}' contiene metadatos de aprobación preforjados o desvinculados."
+                    )
         self.refresh_hash()
         self.approval_bound_hash = self.plan_hash
         return self.approval_bound_hash
