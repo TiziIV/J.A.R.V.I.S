@@ -2579,10 +2579,14 @@ class ChainOrchestrator:
         approval_hash: str,
         selected_operation_ids: Optional[Sequence[str]] = None,
         input_fn: Callable[[str], str] = input,
+        approval_channel: Optional[Any] = None,
         ttl_seconds: Optional[int] = None,
     ) -> str:
-        """Emite token efímero solo tras confirmación explícita por consola.
+        """Emite token efímero N5 solo tras decisión humana explícita verificada.
 
+        `ApprovalChannel` (cuando se proporciona) recoge y consume una decisión humana de uso
+        único vinculada al `ChangePlan`, pero N5 (`ChainOrchestrator` + `PolicyEngine`) conserva
+        la autoridad exclusiva para validar el estado, congelar operaciones y emitir el token N5.
         El nonce no es una frontera ante código local comprometido; la garantía cubre
         el flujo de autorización de esta aplicación dentro del proceso actual.
         """
@@ -2622,10 +2626,89 @@ class ChainOrchestrator:
         if reopen_partial and ChainState.AWAITING_APPROVAL not in ALLOWED_STATE_TRANSITIONS.get(record.state, set()):
             raise ApprovalBindingError("La ejecución parcial no admite reabrir la aprobación.")
 
-        prompt = f"Confirme en consola el plan {plan.plan_id} y operaciones {list(normalized)} [s/n]: "
-        answer = input_fn(prompt)
-        if (answer or "").strip().lower() not in {"s", "si", "sí", "y", "yes"}:
-            raise ApprovalBindingError("La autorización humana fue cancelada.")
+        effective_ttl = max(
+            1, int(ttl_seconds or getattr(settings, "CHAIN_APPROVAL_TTL_SECONDS", 300))
+        )
+
+        if approval_channel is not None:
+            from src.runtime.approval import (
+                ApprovalChannel,
+                ApprovalRequest,
+                resolve_approval_channel,
+            )
+
+            resolved_channel = resolve_approval_channel(approval_channel)
+            if not isinstance(approval_channel, ApprovalChannel):
+                raise ApprovalBindingError(
+                    "Canal de aprobación inválido o no confiable; N5 deniega la emisión de token."
+                )
+
+            try:
+                n5_request = ApprovalRequest.for_n5_change_plan(
+                    plan,
+                    approval_hash=current_hash,
+                    selected_operation_ids=normalized,
+                    ttl_seconds=float(effective_ttl),
+                )
+            except ValueError as req_err:
+                raise ApprovalBindingError(
+                    f"No fue posible vincular la solicitud de aprobación N5: {req_err}"
+                ) from req_err
+
+            decision = resolved_channel.request_approval(n5_request)
+            if not decision.approved:
+                raise ApprovalBindingError(
+                    f"La autorización humana fue rechazada o no disponible "
+                    f"({decision.status.value}: {decision.reason or 'sin confirmación explícita'})."
+                )
+
+            # Revalidación TOCTOU del ChangePlan inmediatamente después de recoger la decisión humana.
+            post_hash = plan.approval_hash()
+            post_normalized = self._normalize_selection(plan, selected_operation_ids)
+            if (
+                post_hash != current_hash
+                or record.approval_hash != post_hash
+                or record.approved_plan_snapshot is None
+                or json.loads(plan.canonical_json()) != record.approved_plan_snapshot
+                or (record.bound_operation_ids is not None and post_normalized != record.bound_operation_ids)
+                or post_normalized != normalized
+            ):
+                resolved_channel.revoke_decision(
+                    decision.request_id,
+                    reason="ChangePlan N5 alterado durante la espera de confirmación humana.",
+                )
+                raise ApprovalBindingError(
+                    "El plan N5 fue modificado mientras se esperaba la decisión humana; autorización invalidada."
+                )
+
+            live_binding = ApprovalRequest.build_n5_binding(
+                plan,
+                approval_hash=post_hash,
+                selected_operation_ids=post_normalized,
+            )
+            consumed_ok, consume_reason = resolved_channel.consume_decision(
+                decision,
+                expected_binding=live_binding,
+            )
+            if not consumed_ok:
+                raise ApprovalBindingError(
+                    f"Decisión humana rechazada al consumirse en N5: {consume_reason}"
+                )
+        else:
+            prompt = f"Confirme en consola el plan {plan.plan_id} y operaciones {list(normalized)} [s/n]: "
+            answer = input_fn(prompt)
+            if (answer or "").strip().lower() not in {"s", "si", "sí", "y", "yes"}:
+                raise ApprovalBindingError("La autorización humana fue cancelada.")
+            if (
+                plan.approval_hash() != current_hash
+                or record.approval_hash != current_hash
+                or record.approved_plan_snapshot is None
+                or json.loads(plan.canonical_json()) != record.approved_plan_snapshot
+            ):
+                raise ApprovalBindingError(
+                    "El plan N5 fue modificado durante la confirmación interactiva; autorización invalidada."
+                )
+
         if reopen_partial:
             self.transition_state(plan.execution_id, ChainState.AWAITING_APPROVAL)
         for operation in plan.operations:
@@ -2638,9 +2721,7 @@ class ChainOrchestrator:
                 "execution_id": plan.execution_id,
                 "approval_hash": approval_hash,
                 "selection": normalized,
-                "expires_at": time.time() + max(
-                    1, int(ttl_seconds or getattr(settings, "CHAIN_APPROVAL_TTL_SECONDS", 300))
-                ),
+                "expires_at": time.time() + effective_ttl,
                 "used": False,
             }
         return token

@@ -17,6 +17,7 @@ Modos de inicio:
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import stat
 import time
@@ -35,6 +36,11 @@ from config.settings import (
 )
 from src.brain.brain_manager import ENGINE_SELECTOR_PROMPT, BrainManager
 from src.brain.memory import ConversationMemory
+from src.runtime.approval import (
+    ApprovalChannel,
+    ConsoleApprovalChannel,
+    VoiceApprovalChannel,
+)
 from src.runtime.readiness import (
     N8InspectionStatus,
     RuntimeReadiness,
@@ -345,6 +351,7 @@ def run_console_session(
     memory_handler: Optional[Any] = None,
     memory_capture_service: Optional[Any] = None,
     runtime_readiness: Optional[RuntimeReadiness] = None,
+    approval_channel: Optional[ApprovalChannel] = None,
     journal_dir: Optional[Path | str] = None,
     db_path: Optional[Path | str] = None,
 ) -> None:
@@ -387,6 +394,12 @@ def run_console_session(
     )
     memory_console_handler: Any = memory_handler
     memory_capture_instance: Any = memory_capture_service
+    active_approval_channel: Any = (
+        approval_channel
+        if approval_channel is not None
+        else ConsoleApprovalChannel(input_fn=input_fn, output_fn=output_fn)
+    )
+    brain_manager.approval_channel = active_approval_channel
 
     # Rutas efectivas de la sesión sincronizadas con RuntimeReadiness para evitar
     # cualquier divergencia entre la inspección de arranque y la creación perezosa.
@@ -691,6 +704,7 @@ def run_console_session(
                     if active_readiness.n8_status == SubsystemReadiness.BLOCKED
                     else _resolve_existing_memory_engine()
                 ),
+                approval_channel=active_approval_channel,
                 is_private_mode_fn=_is_private_mode_active,
                 allow_history_in_private_fn=_allow_history_in_private,
                 mutable_allowed_fn=_mutable_allowed_now,
@@ -884,11 +898,24 @@ def run_console_session(
                     continue
 
                 try:
+                    auth_kwargs: dict[str, Any] = {
+                        "approval_hash": approval_hash,
+                        "selected_operation_ids": selected_ids,
+                        "input_fn": input_fn,
+                    }
+                    try:
+                        auth_sig = inspect.signature(orch.authorize_plan_interactively)
+                        if "approval_channel" in auth_sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in auth_sig.parameters.values()
+                        ):
+                            auth_kwargs["approval_channel"] = active_approval_channel
+                    except (TypeError, ValueError):
+                        auth_kwargs["approval_channel"] = active_approval_channel
+
                     auth_token = orch.authorize_plan_interactively(
                         plan,
-                        approval_hash=approval_hash,
-                        selected_operation_ids=selected_ids,
-                        input_fn=input_fn,
+                        **auth_kwargs,
                     )
                     exec_res = orch.execute_approved_plan(
                         plan,
@@ -1148,6 +1175,7 @@ def run_voice_session(
     brain_manager: BrainManager,
     *,
     runtime_readiness: Optional[RuntimeReadiness] = None,
+    approval_channel: Optional[ApprovalChannel] = None,
     journal_dir: Optional[Path | str] = None,
     db_path: Optional[Path | str] = None,
 ) -> None:
@@ -1183,6 +1211,13 @@ def run_voice_session(
     else:
         active_readiness = runtime_readiness
         _bind_readiness_guards(brain_manager, active_readiness)
+
+    active_voice_approval_channel: Any = (
+        approval_channel
+        if approval_channel is not None
+        else VoiceApprovalChannel(notify_fn=print)
+    )
+    brain_manager.approval_channel = active_voice_approval_channel
 
     startup_notice = active_readiness.format_startup_notice()
     if startup_notice:

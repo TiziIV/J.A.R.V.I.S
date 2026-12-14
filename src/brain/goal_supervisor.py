@@ -224,12 +224,14 @@ class ExecutionSupervisor:
         skill_manager: Optional[SkillManager] = None,
         skill_selector: Optional[GoalSkillSelector] = None,
         chain_orchestrator: Optional["ChainOrchestrator"] = None,
+        ensure_orchestrator_fn: Optional[Callable[[], Any]] = None,
         goal_store: Optional[GoalStore | EphemeralGoalStore] = None,
         ephemeral_goal_store: Optional[EphemeralGoalStore] = None,
         evaluator: Optional[PlanEvaluator] = None,
         memory_capture_service: Optional[Any] = None,
         memory_bridge: Optional[GoalMemoryBridge] = None,
         brain_manager: Optional[Any] = None,
+        approval_channel: Optional[Any] = None,
         is_private_mode_fn: Optional[Callable[[], bool]] = None,
         allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
         mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = None,
@@ -242,12 +244,14 @@ class ExecutionSupervisor:
             self.skill_manager
         )
         self.chain_orchestrator: Optional["ChainOrchestrator"] = chain_orchestrator
+        self._ensure_orchestrator_fn: Optional[Callable[[], Any]] = ensure_orchestrator_fn
         self.goal_store: Optional[GoalStore | EphemeralGoalStore] = goal_store
         self.ephemeral_goal_store: EphemeralGoalStore = ephemeral_goal_store or EphemeralGoalStore()
         self.evaluator: PlanEvaluator = evaluator or PlanEvaluator()
         self.memory_capture_service: Optional[Any] = memory_capture_service
         self.memory_bridge: Optional[GoalMemoryBridge] = memory_bridge
         self.brain_manager: Optional[Any] = brain_manager
+        self.approval_channel: Optional[Any] = approval_channel
         self._is_private_mode_fn: Optional[Callable[[], bool]] = is_private_mode_fn
         self._allow_history_in_private_fn: Optional[Callable[[], bool]] = allow_history_in_private_fn
         self._mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = mutable_allowed_fn
@@ -304,6 +308,125 @@ class ExecutionSupervisor:
     def set_memory_bridge(self, memory_bridge: Optional[GoalMemoryBridge]) -> None:
         """Asocia o reemplaza el puente consultivo RAM N8 <-> N6."""
         self.memory_bridge = memory_bridge
+
+    def set_approval_channel(self, approval_channel: Optional[Any]) -> None:
+        """Asocia o reemplaza el canal de recogida de decisiones humanas explícitas (`ApprovalChannel`)."""
+        self.approval_channel = approval_channel
+
+    def _request_and_authorize_n6_tasks(
+        self,
+        plan: GoalPlan,
+        tasks_to_approve: list[GoalTask],
+        *,
+        approval_channel: Optional[Any] = None,
+        approval_callback: Optional[Callable[[GoalPlan, list[GoalTask]], bool]] = None,
+    ) -> bool:
+        """Recoge una decisión humana explícita y, si se consume válidamente, registra la aprobación N6.
+
+        Nota de frontera de autoridad:
+        Esta aprobación solo desbloquea la supervisión N6 para las subtareas vinculadas al `plan_hash`
+        vigente; NO constituye autorización N5 ni sustituye `PolicyEngine` o `ChainOrchestrator`.
+        """
+        if not tasks_to_approve:
+            return False
+        if not plan.verify_integrity():
+            raise GoalAuthorizationError(
+                f"Integridad estructural comprometida en el plan '{plan.plan_id}' antes de solicitar aprobación."
+            )
+
+        effective_channel = (
+            approval_channel if approval_channel is not None else self.approval_channel
+        )
+        if effective_channel is not None:
+            from src.runtime.approval import (
+                ApprovalChannel,
+                ApprovalRequest,
+                resolve_approval_channel,
+            )
+
+            resolved = resolve_approval_channel(effective_channel)
+            if not isinstance(effective_channel, ApprovalChannel):
+                plan.record_event(
+                    "approval_channel_unavailable",
+                    "Solicitud de aprobación rechazada por canal inválido o no confiable.",
+                    details={
+                        "channel": resolved.channel_name,
+                        "pending_task_ids": [t.task_id for t in tasks_to_approve],
+                    },
+                )
+                return False
+
+            try:
+                n6_request = ApprovalRequest.for_n6_tasks(plan, tasks_to_approve)
+            except ValueError as req_err:
+                raise GoalAuthorizationError(
+                    f"No fue posible vincular solicitud de aprobación N6 en '{plan.plan_id}': {req_err}"
+                ) from req_err
+
+            decision = resolved.request_approval(n6_request)
+            if not decision.approved:
+                plan.record_event(
+                    "approval_not_granted",
+                    f"Decisión humana no aprobatoria en canal '{decision.channel_name}' ({decision.status.value}).",
+                    details={
+                        "request_id": decision.request_id,
+                        "status": decision.status.value,
+                        "channel": decision.channel_name,
+                        "reason": decision.reason,
+                        "pending_task_ids": [t.task_id for t in tasks_to_approve],
+                    },
+                )
+                return False
+
+            # Revalidación TOCTOU inmediata y consumo atómico de uso único antes de aprobar tareas.
+            if not plan.verify_integrity():
+                resolved.revoke_decision(
+                    decision.request_id,
+                    reason="Integridad del plan N6 alterada durante la espera de aprobación.",
+                )
+                raise GoalAuthorizationError(
+                    f"El plan '{plan.plan_id}' fue alterado mientras se esperaba la decisión humana; aprobación invalidada."
+                )
+
+            try:
+                live_binding = ApprovalRequest.build_n6_binding(plan, tasks_to_approve)
+            except ValueError as bind_err:
+                resolved.revoke_decision(
+                    decision.request_id,
+                    reason="No se pudo reconstruir el vínculo vivo del plan N6 tras la respuesta.",
+                )
+                raise GoalAuthorizationError(
+                    f"Vínculo del plan '{plan.plan_id}' inválido tras recoger decisión humana: {bind_err}"
+                ) from bind_err
+
+            consumed_ok, consume_reason = resolved.consume_decision(
+                decision,
+                expected_binding=live_binding,
+            )
+            if not consumed_ok:
+                raise GoalAuthorizationError(
+                    f"Decisión humana inválida o no consumible para el plan '{plan.plan_id}': {consume_reason}"
+                )
+
+            self.authorize_sensitive_tasks(
+                plan,
+                task_ids=[t.task_id for t in tasks_to_approve],
+                approval_token=f"N6-CHANNEL:{decision.channel_name}:{decision.decision_id}",
+            )
+            return True
+
+        if approval_callback is not None and approval_callback(plan, tasks_to_approve):
+            if not plan.verify_integrity():
+                raise GoalAuthorizationError(
+                    f"El plan '{plan.plan_id}' fue alterado durante la confirmación; aprobación rechazada."
+                )
+            self.authorize_sensitive_tasks(
+                plan,
+                task_ids=[t.task_id for t in tasks_to_approve],
+            )
+            return True
+
+        return False
 
     def _clear_plan_ram_context(self, plan: GoalPlan) -> None:
         """Libera sobres N8 y anotaciones efímeras al finalizar o cancelar un objetivo."""
@@ -418,6 +541,7 @@ class ExecutionSupervisor:
         *,
         cancel_event: Optional[threading.Event] = None,
         approval_callback: Optional[Callable[[GoalPlan, list[GoalTask]], bool]] = None,
+        approval_channel: Optional[Any] = None,
         input_fn: Callable[[str], str] = input,
         strict_approval: bool = False,
         enable_replan: bool = True,
@@ -463,10 +587,12 @@ class ExecutionSupervisor:
                 for t in plan.tasks
             )
             if has_unapproved_only:
-                if approval_callback is not None and approval_callback(plan, pending_sensitive_initial):
-                    self.authorize_sensitive_tasks(
-                        plan, task_ids=[t.task_id for t in pending_sensitive_initial]
-                    )
+                if self._request_and_authorize_n6_tasks(
+                    plan,
+                    pending_sensitive_initial,
+                    approval_channel=approval_channel,
+                    approval_callback=approval_callback,
+                ):
                     plan.goal.transition_to(GoalStatus.RUNNING)
                 else:
                     if strict_approval:
@@ -524,8 +650,12 @@ class ExecutionSupervisor:
                     and self._dependencies_completed(plan, task)
                 ]
                 if awaiting:
-                    if approval_callback is not None and approval_callback(plan, awaiting):
-                        self.authorize_sensitive_tasks(plan, task_ids=[t.task_id for t in awaiting])
+                    if self._request_and_authorize_n6_tasks(
+                        plan,
+                        awaiting,
+                        approval_channel=approval_channel,
+                        approval_callback=approval_callback,
+                    ):
                         continue
                     if strict_approval:
                         raise GoalAuthorizationError(
@@ -550,6 +680,7 @@ class ExecutionSupervisor:
                     plan,
                     next_task,
                     input_fn=input_fn,
+                    approval_channel=approval_channel,
                 )
             except GoalAuthorizationError as auth_err:
                 # Si el fallo proviene de manipulación estructural o aprobación forjada/desvinculada
@@ -654,6 +785,7 @@ class ExecutionSupervisor:
         task: GoalTask,
         *,
         input_fn: Callable[[str], str] = input,
+        approval_channel: Optional[Any] = None,
     ) -> dict[str, Any]:
         """Ejecuta una sola subtarea revalidando contrato ToolRegistry, integridad, permisos y canal."""
         if not plan.verify_integrity():
@@ -721,6 +853,7 @@ class ExecutionSupervisor:
                     plan=plan,
                     task=task,
                     input_fn=input_fn,
+                    approval_channel=approval_channel,
                 ),
                 timeout_sec=effective_timeout,
                 task_id=task.task_id,
@@ -1312,6 +1445,7 @@ class ExecutionSupervisor:
         plan: GoalPlan,
         task: GoalTask,
         input_fn: Callable[[str], str],
+        approval_channel: Optional[Any] = None,
     ) -> dict[str, Any]:
         """Obliga a que toda operación `GOVERNED_N5_CHAIN` pase por `ChainOrchestrator` + `PolicyEngine`."""
         if self._is_private_active():
@@ -1324,10 +1458,6 @@ class ExecutionSupervisor:
                 block_reason
                 or "Operación persistente vía ChainOrchestrator bloqueada porque N5 se encuentra en estado BLOCKED."
             )
-        if self.chain_orchestrator is None:
-            raise GoalPolicyViolationError(
-                "No es posible modificar archivos sin una instancia activa de ChainOrchestrator y PolicyEngine."
-            )
 
         if not plan.verify_integrity():
             raise GoalAuthorizationError(
@@ -1338,6 +1468,13 @@ class ExecutionSupervisor:
             task,
             require_approval=True,
         )
+
+        if self.chain_orchestrator is None and self._ensure_orchestrator_fn is not None:
+            self.chain_orchestrator = self._ensure_orchestrator_fn()
+        if self.chain_orchestrator is None:
+            raise GoalPolicyViolationError(
+                "No es posible modificar archivos sin una instancia activa de ChainOrchestrator y PolicyEngine."
+            )
 
         from src.runtime.readiness import resolve_effective_tool_registry
 
@@ -1407,11 +1544,22 @@ class ExecutionSupervisor:
 
         self.chain_orchestrator.policy_engine.validate_plan(change_plan)
 
-        auth_token = self.chain_orchestrator.authorize_plan_interactively(
-            change_plan,
-            approval_hash=approval_hash,
-            input_fn=input_fn,
+        effective_channel = (
+            approval_channel if approval_channel is not None else self.approval_channel
         )
+        if effective_channel is not None:
+            auth_token = self.chain_orchestrator.authorize_plan_interactively(
+                change_plan,
+                approval_hash=approval_hash,
+                input_fn=input_fn,
+                approval_channel=effective_channel,
+            )
+        else:
+            auth_token = self.chain_orchestrator.authorize_plan_interactively(
+                change_plan,
+                approval_hash=approval_hash,
+                input_fn=input_fn,
+            )
         exec_summary = self.chain_orchestrator.execute_approved_plan(
             change_plan,
             approval_hash=approval_hash,

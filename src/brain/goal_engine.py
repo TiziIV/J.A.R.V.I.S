@@ -63,12 +63,14 @@ class GoalEngine:
         skill_manager: Optional[SkillManager] = None,
         brain_manager: Optional["BrainManager"] = None,
         chain_orchestrator: Optional["ChainOrchestrator"] = None,
+        ensure_orchestrator_fn: Optional[Callable[[], Any]] = None,
         context_engine: Optional["ContextAwarenessEngine"] = None,
         goal_store: Optional[GoalStore | EphemeralGoalStore] = None,
         ephemeral_goal_store: Optional[EphemeralGoalStore] = None,
         limits: Optional[GoalEngineLimits] = None,
         memory_capture_service: Optional[Any] = None,
         memory_engine: Optional[Any] = None,
+        approval_channel: Optional[Any] = None,
         is_private_mode_fn: Optional[Callable[[], bool]] = None,
         allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
         mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = None,
@@ -77,6 +79,7 @@ class GoalEngine:
         self.skill_manager: SkillManager = skill_manager or SkillManager()
         self.brain_manager: Optional["BrainManager"] = brain_manager
         self.chain_orchestrator: Optional["ChainOrchestrator"] = chain_orchestrator
+        self._ensure_orchestrator_fn: Optional[Callable[[], Any]] = ensure_orchestrator_fn
         self.context_engine: Optional["ContextAwarenessEngine"] = context_engine
         self.memory_capture_service: Optional[Any] = memory_capture_service
         resolved_mem_engine = (
@@ -85,6 +88,7 @@ class GoalEngine:
             else getattr(brain_manager, "memory_engine", None)
         )
         self.memory_engine: Optional[Any] = resolved_mem_engine
+        self.approval_channel: Optional[Any] = approval_channel
         self._is_private_mode_fn: Optional[Callable[[], bool]] = is_private_mode_fn
         self._allow_history_in_private_fn: Optional[Callable[[], bool]] = allow_history_in_private_fn
         self._mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = mutable_allowed_fn
@@ -118,12 +122,14 @@ class GoalEngine:
             skill_manager=self.skill_manager,
             skill_selector=self.skill_selector,
             chain_orchestrator=chain_orchestrator,
+            ensure_orchestrator_fn=self._resolve_or_attach_orchestrator,
             goal_store=self.goal_store,
             ephemeral_goal_store=self.ephemeral_goal_store,
             evaluator=self.evaluator,
             memory_capture_service=memory_capture_service,
             memory_bridge=self.memory_bridge,
             brain_manager=brain_manager,
+            approval_channel=approval_channel,
             is_private_mode_fn=lambda: self.is_private_mode,
             allow_history_in_private_fn=lambda: self.allow_history_in_private,
             mutable_allowed_fn=self._mutable_allowed_fn,
@@ -227,6 +233,19 @@ class GoalEngine:
         """Conecta tardíamente `ChainOrchestrator` cuando el usuario lo inicializa."""
         self.chain_orchestrator = chain_orchestrator
         self.supervisor.chain_orchestrator = chain_orchestrator
+
+    def _resolve_or_attach_orchestrator(self) -> Optional["ChainOrchestrator"]:
+        """Inicializa perezosamente `ChainOrchestrator` solo cuando una tarea gobernada aprobada lo requiere."""
+        if self.chain_orchestrator is None and self._ensure_orchestrator_fn is not None:
+            created = self._ensure_orchestrator_fn()
+            if created is not None:
+                self.set_chain_orchestrator(created)
+        return self.chain_orchestrator
+
+    def set_approval_channel(self, approval_channel: Optional[Any]) -> None:
+        """Conecta o reemplaza el `ApprovalChannel` utilizado por la supervisión N6."""
+        self.approval_channel = approval_channel
+        self.supervisor.set_approval_channel(approval_channel)
 
     def set_context_engine(self, context_engine: Optional["ContextAwarenessEngine"]) -> None:
         """Conecta o reemplaza el motor de observación contextual N7."""
@@ -598,6 +617,7 @@ class GoalEngine:
         execute: bool = False,
         cancel_event: Optional[threading.Event] = None,
         approval_callback: Optional[Callable[[GoalPlan, list[GoalTask]], bool]] = None,
+        approval_channel: Optional[Any] = None,
         input_fn: Callable[[str], str] = input,
         strict_approval: bool = False,
         enable_replan: bool = True,
@@ -630,6 +650,7 @@ class GoalEngine:
                 target_plan,
                 cancel_event=cancel_event,
                 approval_callback=approval_callback,
+                approval_channel=approval_channel,
                 input_fn=input_fn,
                 strict_approval=strict_approval,
                 enable_replan=enable_replan,
@@ -720,6 +741,7 @@ class GoalEngine:
         *,
         cancel_event: Optional[threading.Event] = None,
         approval_callback: Optional[Callable[[GoalPlan, list[GoalTask]], bool]] = None,
+        approval_channel: Optional[Any] = None,
         input_fn: Callable[[str], str] = input,
         strict_approval: bool = False,
         enable_replan: bool = True,
@@ -737,6 +759,7 @@ class GoalEngine:
             target_plan,
             cancel_event=cancel_event,
             approval_callback=approval_callback,
+            approval_channel=approval_channel,
             input_fn=input_fn,
             strict_approval=strict_approval,
             enable_replan=enable_replan,

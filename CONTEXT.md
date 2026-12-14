@@ -1906,3 +1906,63 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
   - **F03 (`LOW`):** sobre-restricción conservadora de `requires_approval_by_default` en N6 para lecturas de herramientas híbridas (`file_editor(read/discover)`, `clipboard_manager(leer)`) y bloqueo conservador de `file_editor(read)` en modo privado mediante `_is_file_mutating_skill`.
   - **F04 (`INFO`):** documentación adicional explícita de que `is_mutable_skill_call()` clasifica mutabilidad por herramienta/acción/identidad y no reemplaza la validación completa de esquema `validate_call(..., strict_unknown_keys=True)`.
   - **Observaciones informativas previas:** llamada histórica tolerante `sys_skill.execute(metric="todo")` en `src/brain/chain_orchestrator.py:1894` (fase N5 cerrada), stubs huérfanos sin importadores (`src/agent.py`, `src/tools/system_tools.py`) y método no invocado `WebDocumentConverter.export()`.
+
+---
+
+## Fase N9.1 / Tarea 3 — Implementación de `ApprovalChannel`
+
+### 1. Objetivo, Arquitectura Implementada y Límites de Autoridad
+
+- **Objetivo de `ApprovalChannel`:** establecer en `src/runtime/approval.py` (reexportado por `src/runtime/__init__.py`) el mecanismo desacoplado de recogida y transmisión de decisiones humanas explícitas y verificables para operaciones que requieren aprobación, conectando la interacción humana con la gobernanza existente sin duplicar ni sustituir a N5. Prompts íntegros registrados en `prompts_history.txt` (excluido de Git).
+- **Arquitectura implementada (100 % biblioteca estándar + `config.settings` + `redact_secrets`, cero carga de audio/Whisper/GPU/LLM):**
+  - `ApprovalDecisionStatus`: taxonomía cerrada (`APPROVED`, `DENIED`, `NO_RESPONSE`, `TIMEOUT`, `CANCELLED`, `CHANNEL_UNAVAILABLE`, `INVALID_REQUEST`, `CHANNEL_ERROR`) con **`Default: DENY`** obligatorio.
+  - `ApprovalTargetKind`, `ApprovalTargetBinding` (`frozen=True`) y `compute_parameters_fingerprint()`: vinculación criptográfica determinista a `(target_kind, plan_id, goal_id, execution_id, task_ids, operation_ids, target_hash, parameters_fingerprint SHA-256, execution_channel, risk_level)` con validación estructural estricta y comparación en tiempo constante (`hmac.compare_digest`).
+  - `ApprovalItemPreview`, `ApprovalRequest` (`for_n6_tasks()`, `build_n6_binding()`, `for_n5_change_plan()`, `build_n5_binding()`) y `ApprovalDecision` (`frozen=True`, con invariantes en `__post_init__` que prohíben `approved=True` salvo `status == APPROVED`, vínculo válido y etiqueta HMAC interna no vacía).
+  - `ApprovalCoordinator`: coordinador thread-safe (`threading.RLock`) del ciclo de vida (`PENDING`, `DECIDED`, `CONSUMED`, `REVOKED`, `CANCELLED`, `EXPIRED`) con clave HMAC-SHA256 efímera por instancia, aislamiento entre solicitudes concurrentes por `request_id`, rechazo de respuestas sin solicitud activa o duplicadas, TTL fijo no prorrogable compatible con `CHAIN_APPROVAL_TTL_SECONDS`, revocación (`revoke`, `revoke_for_plan`) y consumo único atómico (`validate_and_consume`).
+  - `ApprovalChannel` (ABC) y canales concretos: `ConsoleApprovalChannel` (canal interactivo inicial), `VoiceApprovalChannel` (canal conservador fail-closed para modo voz) y `UnavailableApprovalChannel` + `resolve_approval_channel()` (degradación segura ante canal ausente o inválido).
+- **Responsabilidades y límites estrictos:**
+  - `ApprovalChannel` **únicamente recoge y transmite decisiones humanas explícitas**; jamás concede permisos por sí mismo, no ejecuta `skill.execute()`, no altera políticas, no modifica `RuntimeReadiness` ni sustituye tokens o controles de N5.
+  - **Relación con N5 (`src/brain/chain_orchestrator.py`):** `ChainOrchestrator` y `PolicyEngine` conservan autoridad exclusiva sobre `GOVERNED_N5_CHAIN`. `ChainOrchestrator.authorize_plan_interactively(..., approval_channel=...)` mantiene intacto el camino legado `input_fn` cuando `approval_channel is None` y, cuando recibe un `ApprovalChannel`, recoge la decisión vinculada a `ChangePlan.approval_hash()` y `selected_operation_ids`, revalida ausencia de mutaciones TOCTOU del `ChangePlan`, consume atómicamente la decisión humana y solo entonces congela operaciones y emite su propio token efímero N5 de un solo uso validado por `execute_approved_plan()`.
+  - **Relación con N6 (`src/brain/goal_supervisor.py`, `src/brain/goal_engine.py`, `src/brain/goal_console.py`):** `ExecutionSupervisor._request_and_authorize_n6_tasks()` solicita confirmación humana vinculada al `plan_hash` vigente y a los parámetros normalizados de las subtareas sensibles, revalida `plan.verify_integrity()` y el `live_binding` inmediatamente antes de consumir la decisión (`consume_decision`) y delega en `authorize_sensitive_tasks()` preservando el invariante F01. Una decisión positiva en N6 nunca evita la compuerta gobernada N5 cuando una tarea enruta a `_execute_via_chain_orchestrator()`, ni habilita mutaciones cuando `RuntimeReadiness` reporta N5 `BLOCKED` o durante `/privado`.
+  - **`ToolRegistry`, `RuntimeReadiness` y `BrainManager`:** conservan sin cambios sus responsabilidades; la presencia de `brain_manager.approval_channel` en sesión de consola o voz no habilita mutaciones ni ejecuta tool calling autónomo de proveedores LLM.
+
+### 2. Flujo de Solicitud/Decisión, Timeout, Vinculación y Canales (`Consola` y `Voz`)
+
+- **Flujo completo de solicitud y decisión:**
+  1. El consumidor (`ExecutionSupervisor` en N6 o `ChainOrchestrator` en N5) construye un `ApprovalRequest` inmutable con `request_id` único, `prompt_nonce`, `ApprovalTargetBinding` y vistas previas sanitizadas con `redact_secrets()`.
+  2. `ApprovalChannel.request_approval()` valida y registra la solicitud como `PENDING` en `ApprovalCoordinator` con `expires_at = created_at_monotonic + ttl_seconds` (`CHAIN_APPROVAL_TTL_SECONDS = 300` s por defecto, nunca prorrogado por reintentos).
+  3. El canal recoge la entrada cruda, la normaliza de forma conservadora y resuelve el registro en `ApprovalCoordinator`.
+  4. Antes de actuar, el consumidor recalcula en vivo el `ApprovalTargetBinding` del plan/operación y llama a `consume_decision(decision, expected_binding=live_binding)`. Cualquier discrepancia de plan, tarea, operación, parámetros, hash o firma HMAC revoca permanentemente el registro y falla cerrado.
+- **Comportamiento de timeout, silencio, ambigüedad y errores:**
+  - `ConsoleApprovalChannel` serializa el acceso a E/S con `threading.Lock`, aplica timeout real mediante hilo lector daemon + verificación de reloj monotónico, y descarta cualquier respuesta tardía posterior al vencimiento sin permitir que apruebe la solicitud expirada ni la siguiente.
+  - Respuestas vacías/`None` -> `NO_RESPONSE`; frases ambiguas o códigos `nonce` de otra solicitud -> `DENIED` (`ambiguous_input=True`); `cancelar`/`abortar`, `EOFError` o `KeyboardInterrupt` -> `CANCELLED`; excepciones internas de E/S -> `CHANNEL_ERROR` con secretos redactados. Ninguno de estos estados produce `approved=True`.
+- **Canales disponibles y limitaciones del canal de voz (`main.py`):**
+  - `run_console_session` cablea `ConsoleApprovalChannel` para modos `TEXT` y `TTS` (integrado con `/plan ejecutar`, `/plan reanudar` y `/optimizar`), preservando arranque liviano sin importar `src.audio.*` ni `faster_whisper`.
+  - `run_voice_session` asocia `VoiceApprovalChannel`, que **no habilita aprobación hablada automática** y rechaza cualquier transcripción STT no autenticada (incluso `"sí"` o `"aprobar"`) devolviendo `CHANNEL_UNAVAILABLE` / `DENIED`. La confirmación hablada autenticada permanece diferida a fases posteriores conforme a `docs/ROADMAP_MASTER.md` §2.3, y el ciclo físico completo de micrófono/wake word/STT sigue pendiente de prueba manual en hardware real.
+
+### 3. Verificaciones Realmente Ejecutadas e Integridad de Datos
+
+- **Compilación (`py_compile` con `python -B`):** `src/runtime/approval.py`, `src/runtime/__init__.py`, `src/brain/chain_orchestrator.py`, `src/brain/goal_supervisor.py`, `src/brain/goal_engine.py`, `src/brain/goal_console.py`, `main.py`, `tests/test_approval_channel_n9_1.py` -> **OK (código 0)**.
+- **Nueva suite dedicada `tests.test_approval_channel_n9_1`:** **21/21 OK** (contratos, consola, redacción de secretos, canal de voz, integración N5/N6/`RuntimeReadiness`/`/privado`/`with_trusted_test_bindings()`, subproceso limpio sin módulos de audio/Whisper y cobertura explícita de los **20 escenarios adversariales** obligatorios).
+- **Matriz global aislada del repositorio (`tests/test_*.py` con redirección aislada de `logging.FileHandler` fuera del repositorio):**
+  - Módulos descubiertos: **42**
+  - Módulos ejecutados: **41**
+  - Módulos excluidos: **1** (`tests/test_logger.py`, excluido expresamente porque abre y escribe sobre `<repo>/jarvis_system.log` real).
+  - Resultado sobre los 41 módulos ejecutados: **793/793 pruebas aprobadas** (`FAILURES=0`, `0` errores).
+- **Integridad verificada de archivos protegidos (antes == después):**
+  - `data/memory_store.json`: `1.218` bytes, SHA-256 `83640EAADFF5E33FEB9126F6EEBB9F7960F924F01BB3A1968468014223341222` (intacto).
+  - `data/file_editor_audit.jsonl`: `283.090` bytes, SHA-256 `A556ADF1E3446DC23EBDD544E873B9623803D772FC273595B59DAC27BADDA139` (intacto).
+  - `jarvis_system.log`: `265.311` bytes, SHA-256 `D648B20578E9C1B18C9DF2CB61495F37C9F259461F2BE04916A2E60A915084CF` (intacto).
+  - `data/experiences.db`, `data/goals/` y `data/transactions/`: inexistentes (`False`).
+
+### 4. Estado Actual de N9.1 y Deuda Técnica Pendiente
+
+- **Estado de N9.1 (aún NO cerrada):**
+  - Tarea 1 — Startup Recovery & Runtime Foundation (`RuntimeReadiness`): **CERRADA**.
+  - Tarea 2 — `ToolRegistry` SSOT (con remediación F01 + F02): **CERRADA**.
+  - Tarea 3 — `ApprovalChannel`: **IMPLEMENTADA Y VALIDADA** (lista para auditoría independiente de Antigravity Argon).
+  - Tarea 4 — `JarvisRuntime` (fachada de integración runtime): **PENDIENTE** (no implementada).
+  - Validación integral final de cierre de N9.1: **PENDIENTE**.
+- **Deuda técnica pendiente (no bloqueante, preservada fuera de alcance):**
+  - Confirmación multimodal autenticada por voz (diferida hasta definir garantías anti-ruido/anti-replay conforme al roadmap) y validación física manual del pipeline completo de micrófono/wake word/STT en hardware real.
+  - Observaciones previas no bloqueantes: `F03` (`LOW`, sobre-restricción conservadora de `requires_approval_by_default` en lecturas de herramientas híbridas N6), `F04` (`INFO`, nota documental de alcance de `is_mutable_skill_call()`), llamada tolerante `sys_skill.execute(metric="todo")` en `src/brain/chain_orchestrator.py:1894` y stubs históricos sin importadores (`src/agent.py`, `src/tools/system_tools.py`).

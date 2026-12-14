@@ -10,12 +10,8 @@ from __future__ import annotations
 from typing import Any, Callable, Optional
 
 from src.brain.goal_engine import GoalEngine
-from src.brain.goal_models import GoalError, GoalPlan, GoalTask
-
-
-_POSITIVE_CONFIRMATIONS: frozenset[str] = frozenset(
-    {"si", "sí", "s", "yes", "y", "confirmar", "aprobar"}
-)
+from src.brain.goal_models import GoalError
+from src.runtime.approval import ApprovalChannel, ConsoleApprovalChannel
 
 
 class GoalConsoleHandler:
@@ -32,6 +28,7 @@ class GoalConsoleHandler:
         memory_capture_service: Any = None,
         memory_capture_service_factory: Optional[Callable[[], Any]] = None,
         memory_engine: Any = None,
+        approval_channel: Optional[Any] = None,
         is_private_mode_fn: Optional[Callable[[], bool]] = None,
         allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
         mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = None,
@@ -46,11 +43,15 @@ class GoalConsoleHandler:
         self._memory_capture_service = memory_capture_service
         self._memory_capture_service_factory = memory_capture_service_factory
         self._memory_engine = memory_engine
+        self._approval_channel: Optional[Any] = approval_channel
         self._is_private_mode_fn = is_private_mode_fn
         self._allow_history_in_private_fn = allow_history_in_private_fn
         self._mutable_allowed_fn = mutable_allowed_fn
         self._input_fn = input_fn
         self._output_fn = output_fn
+        if self._goal_engine is not None and self._ensure_orchestrator_fn is not None:
+            if getattr(self._goal_engine, "_ensure_orchestrator_fn", None) is None:
+                self._goal_engine._ensure_orchestrator_fn = self._ensure_orchestrator_fn
 
     def set_memory_engine(self, memory_engine: Any) -> None:
         """Conecta la instancia única de `MemoryEngine` sin duplicar SQLite."""
@@ -69,15 +70,39 @@ class GoalConsoleHandler:
             self._goal_engine = GoalEngine(
                 skill_manager=self._skill_manager,
                 brain_manager=self._brain_manager,
+                ensure_orchestrator_fn=self._ensure_orchestrator_fn,
                 context_engine=self._context_engine,
                 memory_capture_service=self._memory_capture_service,
                 memory_engine=self._memory_engine,
+                approval_channel=self._approval_channel,
                 is_private_mode_fn=self._is_private_mode_fn,
                 allow_history_in_private_fn=self._allow_history_in_private_fn,
                 mutable_allowed_fn=self._mutable_allowed_fn,
                 use_ai=False,
             )
         return self._goal_engine
+
+    def _resolve_active_approval_channel(
+        self,
+        *,
+        active_in: Callable[[str], str],
+        active_out: Callable[[str], None],
+    ) -> Any:
+        """Selecciona el `ApprovalChannel` de sesión respetando overrides de E/S en consola."""
+        if self._approval_channel is not None:
+            if isinstance(self._approval_channel, ConsoleApprovalChannel) and (
+                active_in is not self._input_fn or active_out is not self._output_fn
+            ):
+                return ConsoleApprovalChannel(
+                    input_fn=active_in,
+                    output_fn=active_out,
+                    coordinator=self._approval_channel.coordinator,
+                )
+            return self._approval_channel
+        return ConsoleApprovalChannel(
+            input_fn=active_in,
+            output_fn=active_out,
+        )
 
     @staticmethod
     def is_goal_command(text: str) -> bool:
@@ -189,60 +214,23 @@ class GoalConsoleHandler:
                         active_out(f"JARVIS: {msg}")
                         return msg
 
-                    needs_chain = any(
-                        self.engine.skill_selector.requires_chain_orchestrator(t.skill_name, t.metadata)
-                        for t in active.tasks
-                    )
-                    already_approved_chain = any(
-                        self.engine.skill_selector.requires_chain_orchestrator(t.skill_name, t.metadata)
-                        and t.approval_granted
-                        for t in active.tasks
-                    )
-                    mutable_ok_now = (
-                        self._mutable_allowed_fn()[0]
-                        if self._mutable_allowed_fn is not None
-                        else True
-                    )
                     if (
-                        mutable_ok_now
-                        and already_approved_chain
-                        and self.engine.chain_orchestrator is None
-                        and self._ensure_orchestrator_fn is not None
+                        self._ensure_orchestrator_fn is not None
+                        and getattr(self.engine, "_ensure_orchestrator_fn", None) is None
                     ):
-                        self.engine.set_chain_orchestrator(self._ensure_orchestrator_fn())
+                        self.engine._ensure_orchestrator_fn = self._ensure_orchestrator_fn
 
-                    def _console_approval(plan: GoalPlan, awaiting: list[GoalTask]) -> bool:
-                        active_out("\n[Autorización requerida — N6]")
-                        active_out(f"Plan: {plan.plan_id} (hash={plan.plan_id and plan.plan_hash[:12]}...)")
-                        for item in awaiting:
-                            active_out(
-                                f"  - [{item.task_id}] {item.title} | "
-                                f"skill={item.skill_name} | riesgo={item.risk_category.value} | "
-                                f"params={item.skill_params}"
-                            )
-                        try:
-                            answer = active_in(
-                                "¿Confirmas explícitamente autorizar estas operaciones sensibles? [si/no] > "
-                            )
-                        except (EOFError, KeyboardInterrupt):
-                            return False
-                        confirmed = str(answer or "").strip().lower() in _POSITIVE_CONFIRMATIONS
-                        if (
-                            confirmed
-                            and mutable_ok_now
-                            and needs_chain
-                            and self.engine.chain_orchestrator is None
-                            and self._ensure_orchestrator_fn is not None
-                        ):
-                            self.engine.set_chain_orchestrator(self._ensure_orchestrator_fn())
-                        return confirmed
+                    active_channel: ApprovalChannel | Any = self._resolve_active_approval_channel(
+                        active_in=active_in,
+                        active_out=active_out,
+                    )
 
                     if rest_lower == "reanudar":
                         self._ensure_memory_capture_service()
                         result = self.engine.resume_plan(
                             active,
                             execute=True,
-                            approval_callback=_console_approval,
+                            approval_channel=active_channel,
                             input_fn=active_in,
                             strict_approval=False,
                         )
@@ -250,7 +238,7 @@ class GoalConsoleHandler:
                         self._ensure_memory_capture_service()
                         result = self.engine.execute_plan(
                             active,
-                            approval_callback=_console_approval,
+                            approval_channel=active_channel,
                             input_fn=active_in,
                             strict_approval=False,
                         )
