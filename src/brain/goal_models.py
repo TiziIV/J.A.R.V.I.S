@@ -1032,6 +1032,7 @@ class GoalPlan:
     replan_count: int = 0
     plan_hash: str = ""
     approval_bound_hash: Optional[str] = None
+    approval_session_id: Optional[str] = None
     history: list[ExecutionHistoryEntry] = field(default_factory=list)
     replan_history: list[ReplanDecision] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now_iso)
@@ -1077,6 +1078,7 @@ class GoalPlan:
         pierde su aprobación para exigir confirmación explícita sobre el nuevo `plan_hash`.
         """
         self.approval_bound_hash = None
+        self.approval_session_id = None
         for task in self.tasks:
             if task.status in TERMINAL_TASK_STATUSES:
                 continue
@@ -1087,6 +1089,59 @@ class GoalPlan:
                 or task.approval_token is not None
             ):
                 task.revoke_approval()
+
+    def invalidate_stale_session_approvals(self, active_session_id: str) -> list[str]:
+        """Revoca aprobaciones no terminales de sesiones/procesos anteriores (N9.1 / Tarea 3 — F03).
+
+        La clave HMAC y el registro de `ApprovalCoordinator` son efímeros en RAM por proceso;
+        por tanto, las tareas sensibles pendientes de ejecutarse no conservan autorización
+        automática tras reiniciar el proceso y deben solicitar nueva confirmación humana,
+        preservando intacta la evidencia e integridad de las tareas ya `COMPLETED`.
+        """
+        if not self.verify_integrity():
+            return []
+        non_terminal_approved = [
+            task
+            for task in self.tasks
+            if task.status not in TERMINAL_TASK_STATUSES
+            and (
+                task.approval_granted
+                or task.status == TaskStatus.APPROVED
+                or task.approval_hash is not None
+                or task.approval_token is not None
+            )
+        ]
+        if not non_terminal_approved:
+            return []
+
+        clean_active = active_session_id.strip() if isinstance(active_session_id, str) else ""
+        if (
+            clean_active
+            and _is_nonempty_exact_hash(self.approval_session_id)
+            and self.approval_session_id == clean_active
+        ):
+            return []
+
+        revoked_ids: list[str] = []
+        for task in non_terminal_approved:
+            revoked_ids.append(task.task_id)
+            task.revoke_approval()
+
+        has_completed_approved = any(
+            task.status == TaskStatus.COMPLETED and task.approval_granted is True
+            for task in self.tasks
+        )
+        if not has_completed_approved:
+            self.approval_bound_hash = None
+        self.approval_session_id = None
+
+        if self.goal.status == GoalStatus.APPROVED:
+            self.goal.transition_to(GoalStatus.PAUSED)
+            self.goal.transition_to(GoalStatus.AWAITING_APPROVAL)
+        elif self.goal.status in {GoalStatus.PAUSED, GoalStatus.RUNNING, GoalStatus.PLANNED}:
+            self.goal.transition_to(GoalStatus.AWAITING_APPROVAL)
+
+        return revoked_ids
 
     def validate_task_approval_binding(
         self,
@@ -1186,11 +1241,12 @@ class GoalPlan:
                                 return False
         return True
 
-    def bind_approval(self) -> str:
+    def bind_approval(self, *, session_id: Optional[str] = None) -> str:
         """Fija el hash estructural actual como evidencia vinculante de la aprobación del usuario.
 
-        Seguridad (F01): rechaza vincular el plan si alguna tarea no terminal ya trae una
-        aprobación preforjada o huérfana no asociada previamente a este mismo hash inalterado.
+        Seguridad (F01 / F03): rechaza vincular el plan si alguna tarea no terminal ya trae una
+        aprobación preforjada o huérfana no asociada previamente a este mismo hash inalterado,
+        y asocia la aprobación a la sesión efímera del proceso actual.
         """
         computed = self.compute_plan_hash()
         for task in self.tasks:
@@ -1215,8 +1271,17 @@ class GoalPlan:
                         f"No se permite vincular aprobación en el plan '{self.plan_id}': "
                         f"la subtarea '{task.task_id}' contiene metadatos de aprobación preforjados o desvinculados."
                     )
+        if session_id is not None:
+            if not _is_nonempty_exact_hash(session_id):
+                raise GoalAuthorizationError("Identificador de sesión de aprobación inválido.")
+            resolved_session = session_id
+        else:
+            from src.runtime.approval import get_process_approval_session_id
+
+            resolved_session = get_process_approval_session_id()
         self.refresh_hash()
         self.approval_bound_hash = self.plan_hash
+        self.approval_session_id = resolved_session
         return self.approval_bound_hash
 
     def get_task(self, task_id: str) -> Optional[GoalTask]:
@@ -1311,6 +1376,7 @@ class GoalPlan:
             "replan_count": self.replan_count,
             "plan_hash": self.plan_hash,
             "approval_bound_hash": self.approval_bound_hash,
+            "approval_session_id": self.approval_session_id,
             "history": [entry.to_dict() for entry in self.history],
             "replan_history": [decision.to_dict() for decision in self.replan_history],
             "n8_context_exposed": eff_n8_exposed,
@@ -1329,6 +1395,11 @@ class GoalPlan:
             replan_count=int(data.get("replan_count", 0)),
             plan_hash=str(data.get("plan_hash") or ""),
             approval_bound_hash=data.get("approval_bound_hash"),
+            approval_session_id=(
+                str(data["approval_session_id"])
+                if isinstance(data.get("approval_session_id"), str) and data.get("approval_session_id")
+                else None
+            ),
             history=[ExecutionHistoryEntry.from_dict(item) for item in (data.get("history") or [])],
             replan_history=[ReplanDecision.from_dict(item) for item in (data.get("replan_history") or [])],
             created_at=str(data.get("created_at") or utc_now_iso()),

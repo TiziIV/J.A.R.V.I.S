@@ -31,7 +31,7 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from config import settings
 from src.brain.exceptions import redact_secrets
@@ -43,12 +43,27 @@ _CONTROL_CHARS_RE: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f]")
 _EXPLICIT_AFFIRMATIVE_TOKENS: frozenset[str] = frozenset(
     {"si", "sí", "s", "yes", "y", "aprobar", "confirmar"}
 )
+_NONCE_AFFIRMATIVE_VERBS: frozenset[str] = frozenset(
+    {"aprobar", "confirmar", "si", "sí", "yes"}
+)
 _EXPLICIT_NEGATIVE_TOKENS: frozenset[str] = frozenset(
     {"no", "n", "rechazar", "denegar", "deny"}
 )
 _EXPLICIT_CANCEL_TOKENS: frozenset[str] = frozenset(
     {"cancelar", "cancel", "abortar", "abort"}
 )
+
+_UNSET: Any = object()
+
+# Identificador efímero de sesión de proceso (N9.1 / Tarea 3 — F03):
+# cambia en cada arranque de Python para invalidar aprobaciones sensibles N6 persistidas
+# de procesos previos cuya clave HMAC efímera ya no existe.
+PROCESS_APPROVAL_SESSION_ID: str = f"proc_{secrets.token_hex(16)}"
+
+
+def get_process_approval_session_id() -> str:
+    """Devuelve el identificador efímero de sesión de aprobación del proceso actual."""
+    return PROCESS_APPROVAL_SESSION_ID
 
 
 def _resolve_default_ttl_seconds() -> float:
@@ -195,11 +210,15 @@ def normalize_console_response(
     raw_response: Optional[str],
     *,
     expected_nonce: Optional[str] = None,
+    require_nonce: bool = False,
 ) -> tuple[ApprovalDecisionStatus, str, bool]:
     """Normaliza de forma conservadora la entrada cruda de consola.
 
     Retorna `(status, reason, ambiguous_input)`.
     Nunca interpreta vacío, frases con condiciones, dudas ni texto desconocido como aprobación.
+    Cuando `require_nonce=True` (p. ej. tras un timeout previo o lectura inconclusa en el flujo),
+    rechaza respuestas afirmativas simples (`sí`, `s`, `aprobar`) y exige correlación explícita
+    mediante `<verbo> <expected_nonce>` para impedir que una respuesta tardía apruebe otra solicitud.
     """
     if raw_response is None:
         return (
@@ -234,17 +253,11 @@ def normalize_console_response(
             "Operación rechazada explícitamente por el usuario.",
             False,
         )
-    if lowered in _EXPLICIT_AFFIRMATIVE_TOKENS:
-        return (
-            ApprovalDecisionStatus.APPROVED,
-            "Confirmación humana explícita recibida en consola.",
-            False,
-        )
 
-    # Soporte para confirmación explícita ligada al código nonce mostrado en el prompt
-    # (ej. `aprobar a1b2c3d4` o `confirmar a1b2c3d4`), rechazando códigos de otras solicitudes.
+    # Confirmación explícita correlacionada con el código nonce único de la solicitud activa
+    # (ej. `aprobar a1b2c3d4`, `confirmar a1b2c3d4` o `sí a1b2c3d4`), rechazando otros códigos.
     parts = lowered.split()
-    if len(parts) == 2 and parts[0] in {"aprobar", "confirmar"}:
+    if len(parts) == 2 and parts[0] in _NONCE_AFFIRMATIVE_VERBS:
         if expected_nonce and _is_clean_identifier(expected_nonce, min_len=4):
             if hmac.compare_digest(parts[1], expected_nonce.lower()):
                 return (
@@ -257,6 +270,26 @@ def normalize_console_response(
                 "El código de confirmación no coincide con la solicitud activa.",
                 True,
             )
+        return (
+            ApprovalDecisionStatus.DENIED,
+            "No existe un código nonce válido en la solicitud activa para verificar la confirmación.",
+            True,
+        )
+
+    if lowered in _EXPLICIT_AFFIRMATIVE_TOKENS:
+        if require_nonce:
+            hint = f" ('aprobar {expected_nonce}')" if expected_nonce else ""
+            return (
+                ApprovalDecisionStatus.DENIED,
+                f"Respuesta afirmativa simple rechazada por seguridad tras timeout previo; "
+                f"confirme explícitamente con el código de la solicitud activa{hint}.",
+                True,
+            )
+        return (
+            ApprovalDecisionStatus.APPROVED,
+            "Confirmación humana explícita recibida en consola.",
+            False,
+        )
 
     return (
         ApprovalDecisionStatus.DENIED,
@@ -495,10 +528,13 @@ class ApprovalRequest:
                 }
             )
 
+        goal_ctx = getattr(goal_obj, "context", None)
+        goal_target_app = getattr(goal_ctx, "target_app", None) if goal_ctx is not None else None
         fingerprint = compute_parameters_fingerprint(
             {
                 "plan_id": plan_id,
                 "goal_id": goal_id,
+                "goal_target_app": goal_target_app,
                 "tasks": canonical_tasks_payload,
             }
         )
@@ -526,6 +562,9 @@ class ApprovalRequest:
     ) -> "ApprovalRequest":
         """Crea una solicitud de aprobación explícita vinculada a subtareas sensibles de N6."""
         binding = cls.build_n6_binding(plan, tasks, execution_channel=execution_channel)
+        goal_obj = getattr(plan, "goal", None)
+        goal_ctx = getattr(goal_obj, "context", None)
+        goal_ctx_app = getattr(goal_ctx, "target_app", None) if goal_ctx is not None else None
         previews: list[ApprovalItemPreview] = []
         for task in tasks:
             risk_obj = getattr(task, "risk_category", "sensitive_operation")
@@ -533,6 +572,27 @@ class ApprovalRequest:
                 risk_obj.value if isinstance(risk_obj, Enum) else str(risk_obj or "sensitive_operation")
             ).strip()
             skill_label = str(getattr(task, "skill_name", None) or "operacion_interna").strip()
+            raw_params = dict(getattr(task, "skill_params", None) or {})
+            raw_meta = dict(getattr(task, "metadata", None) or {})
+
+            # F02: La vista previa muestra fielmente destino/ruta y aplicación efectivos
+            # (incluyendo `task.metadata["target_app"]` y `task.metadata["file_path"]`) con redacción de secretos.
+            scope_parts: list[str] = [f"plan={binding.plan_id}"]
+            eff_app = raw_meta.get("target_app") or raw_params.get("game_or_app_name") or goal_ctx_app
+            if eff_app is not None and str(eff_app).strip():
+                clean_app = _sanitize_single_line(str(eff_app), max_len=80)
+                if clean_app:
+                    scope_parts.append(f"app={clean_app}")
+            eff_path = (
+                raw_meta.get("file_path")
+                or raw_params.get("file_path")
+                or raw_params.get("output_path")
+            )
+            if eff_path is not None and str(eff_path).strip():
+                clean_path = _sanitize_single_line(str(eff_path), max_len=160)
+                if clean_path:
+                    scope_parts.append(f"ruta={clean_path}")
+
             previews.append(
                 ApprovalItemPreview(
                     item_id=str(getattr(task, "task_id", "")).strip(),
@@ -540,12 +600,10 @@ class ApprovalRequest:
                     or "Tarea sensible",
                     operation_name=_sanitize_single_line(skill_label, max_len=80) or "skill",
                     risk_level=risk_val or "sensitive_operation",
-                    scope_detail=f"plan={binding.plan_id}",
-                    redacted_params=_format_redacted_params(dict(getattr(task, "skill_params", None) or {})),
+                    scope_detail=", ".join(scope_parts),
+                    redacted_params=_format_redacted_params(raw_params),
                 )
             )
-
-        goal_obj = getattr(plan, "goal", None)
         goal_summary = _sanitize_single_line(
             getattr(goal_obj, "interpreted_summary", None)
             or getattr(goal_obj, "raw_input", None)
@@ -615,6 +673,7 @@ class ApprovalRequest:
             ops_payload.append(
                 {
                     "id": op_id,
+                    "operation_type": str(getattr(op, "operation_type", "modify") or "modify"),
                     "file_path": str(getattr(op, "file_path", "") or ""),
                     "section": getattr(op, "section", None),
                     "key": str(getattr(op, "key", "") or ""),
@@ -673,6 +732,10 @@ class ApprovalRequest:
             key_txt = str(getattr(op, "key", "") or "")
             key_qualified = f"[{section_txt}] {key_txt}" if section_txt else key_txt
             risk_raw = str(getattr(op, "risk_level", "medium") or "medium").strip() or "medium"
+            raw_op_type = str(getattr(op, "operation_type", None) or "modify").strip()
+            clean_op_type = (
+                _sanitize_single_line(raw_op_type, max_len=40).replace(" ", "_").lower() or "modify"
+            )
             previews.append(
                 ApprovalItemPreview(
                     item_id=op_id,
@@ -681,7 +744,7 @@ class ApprovalRequest:
                         max_len=160,
                     )
                     or f"Modificar {op_id}",
-                    operation_name="file_editor:modify",
+                    operation_name=f"file_editor:{clean_op_type}",
                     risk_level=_sanitize_single_line(risk_raw, max_len=40).replace(" ", "_") or "medium",
                     scope_detail=_sanitize_single_line(getattr(op, "file_path", ""), max_len=180),
                     redacted_params=_format_redacted_params(
@@ -1447,8 +1510,418 @@ class ApprovalChannel(ABC):
         """Implementación específica del canal; devuelve `(status, reason, ambiguous_input)`."""
 
 
+@dataclass
+class _ConsoleReadWaiter:
+    """Ticket exclusivo asociado a la única solicitud que aguarda la próxima línea de consola."""
+
+    request_id: str
+    prompt_nonce: str
+    require_nonce: bool
+    completed: bool = False
+    raw_value: Any = None
+    error: Optional[BaseException] = None
+    from_tainted_read: bool = False
+
+
+class _ConsoleStreamEngine:
+    """Propietario único y serializado de un flujo `input_fn` (N9.1 / Tarea 3 — F01).
+
+    Invariantes garantizadas:
+    - Jamás existe más de un hilo lector activo (`0` o `1`) sobre el mismo `input_fn`,
+      incluso después de múltiples timeouts consecutivos o clonaciones del canal.
+    - Ninguna solicitud expirada o cancelada puede robar respuestas de solicitudes posteriores:
+      al expirar se desacopla inmediatamente su ticket (`_active_waiter = None`).
+    - Si una lectura física queda pendiente tras un timeout (o ocurrió cualquier timeout previo
+      en el flujo), se activa modo de correlación estricta (`_post_timeout_nonce_required=True`):
+      las respuestas afirmativas simples sin nonce (`sí`, `s`, `aprobar`) se rechazan fail-closed
+      y solo puede aprobar el código `prompt_nonce` único, vigente y no retirado de la nueva solicitud.
+    """
+
+    def __init__(self, input_fn: Callable[[str], str]) -> None:
+        self._input_fn: Callable[[str], str] = input_fn
+        self._request_lock: threading.Lock = threading.Lock()
+        self._cond: threading.Condition = threading.Condition(threading.Lock())
+        self._worker: Optional[threading.Thread] = None
+        self._in_flight_read: bool = False
+        self._tainted_in_flight: bool = False
+        self._post_timeout_nonce_required: bool = False
+        self._pending_prompt: Optional[str] = None
+        self._active_waiter: Optional[_ConsoleReadWaiter] = None
+        self._retired_nonces: set[str] = set()
+        self._closed: bool = False
+
+    @property
+    def input_fn(self) -> Callable[[str], str]:
+        return self._input_fn
+
+    @property
+    def is_closed(self) -> bool:
+        with self._cond:
+            return self._closed
+
+    @property
+    def active_reader_count(self) -> int:
+        with self._cond:
+            return 1 if (self._worker is not None and self._worker.is_alive()) else 0
+
+    @property
+    def has_pending_read(self) -> bool:
+        with self._cond:
+            return bool(self._in_flight_read or self._pending_prompt is not None)
+
+    @property
+    def requires_nonce_confirmation(self) -> bool:
+        with self._cond:
+            return bool(self._post_timeout_nonce_required or self._in_flight_read)
+
+    def snapshot_retired_nonces(self) -> set[str]:
+        """Devuelve copia thread-safe de los códigos `prompt_nonce` ya retirados/expirados."""
+        with self._cond:
+            return set(self._retired_nonces)
+
+    def seed_retired_nonces(self, nonces: Iterable[str]) -> None:
+        """Incorpora códigos `prompt_nonce` retirados previamente al clonar hacia otro flujo."""
+        with self._cond:
+            for item in nonces:
+                if isinstance(item, str) and item.strip():
+                    self._retired_nonces.add(item.strip().lower())
+
+    def close(self) -> None:
+        """Cierra de forma determinista el motor del flujo despertando cualquier espera activa."""
+        with self._cond:
+            self._closed = True
+            self._pending_prompt = None
+            if self._in_flight_read:
+                self._tainted_in_flight = True
+            self._post_timeout_nonce_required = True
+            self._cond.notify_all()
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._closed and self._pending_prompt is None:
+                    self._cond.wait()
+                if self._closed and self._pending_prompt is None:
+                    self._worker = None
+                    return
+                prompt_to_read = self._pending_prompt
+                self._pending_prompt = None
+                self._in_flight_read = True
+
+            raw_val: Any = None
+            read_err: Optional[BaseException] = None
+            try:
+                raw_val = self._input_fn(prompt_to_read or "")
+            except BaseException as exc:  # Captura EOFError, KeyboardInterrupt y fallos de E/S.
+                read_err = exc
+
+            with self._cond:
+                was_tainted = self._tainted_in_flight
+                self._in_flight_read = False
+                self._tainted_in_flight = False
+                waiter = self._active_waiter
+                self._active_waiter = None
+                if waiter is not None:
+                    waiter.raw_value = raw_val
+                    waiter.error = read_err
+                    waiter.from_tainted_read = was_tainted
+                    waiter.completed = True
+                # Si `waiter is None`, la respuesta llegó cuando ninguna solicitud aguardaba
+                # (p. ej. respuesta tardía de una solicitud expirada): se descarta sin contaminar.
+                self._cond.notify_all()
+                if self._closed:
+                    self._worker = None
+                    return
+
+    def collect_response(
+        self,
+        request: ApprovalRequest,
+        *,
+        coordinator: ApprovalCoordinator,
+        output_fn: Callable[[str], None],
+        formatted_lines: Sequence[str],
+        effective_timeout: float,
+        force_require_nonce: bool = False,
+        channel_closed_fn: Callable[[], bool] = lambda: False,
+    ) -> tuple[ApprovalDecisionStatus, str, bool]:
+        """Serializa presentación y lectura sobre el único propietario del flujo `input_fn`."""
+        nonce_key = request.prompt_nonce.lower()
+        if self.is_closed or channel_closed_fn():
+            with self._cond:
+                self._retired_nonces.add(nonce_key)
+            return (
+                ApprovalDecisionStatus.CHANNEL_UNAVAILABLE,
+                "Canal de aprobación en consola cerrado; operación denegada.",
+                False,
+            )
+
+        lock_acquired = self._request_lock.acquire(timeout=effective_timeout)
+        if not lock_acquired:
+            with self._cond:
+                self._post_timeout_nonce_required = True
+                self._retired_nonces.add(nonce_key)
+            return (
+                ApprovalDecisionStatus.TIMEOUT,
+                "Tiempo de espera agotado aguardando turno exclusivo del canal de consola.",
+                False,
+            )
+
+        try:
+            if self.is_closed or channel_closed_fn():
+                with self._cond:
+                    self._retired_nonces.add(nonce_key)
+                return (
+                    ApprovalDecisionStatus.CHANNEL_UNAVAILABLE,
+                    "Canal de aprobación en consola cerrado; operación denegada.",
+                    False,
+                )
+
+            current_state = coordinator.get_request_state(request.request_id)
+            if current_state == ApprovalRequestLifecycleState.CANCELLED:
+                with self._cond:
+                    self._retired_nonces.add(nonce_key)
+                return (
+                    ApprovalDecisionStatus.CANCELLED,
+                    "Solicitud cancelada antes de presentar el prompt en consola.",
+                    False,
+                )
+            if current_state == ApprovalRequestLifecycleState.REVOKED:
+                with self._cond:
+                    self._retired_nonces.add(nonce_key)
+                return (
+                    ApprovalDecisionStatus.DENIED,
+                    "Solicitud revocada antes de presentar el prompt en consola.",
+                    False,
+                )
+            if current_state == ApprovalRequestLifecycleState.EXPIRED:
+                with self._cond:
+                    self._retired_nonces.add(nonce_key)
+                return (
+                    ApprovalDecisionStatus.TIMEOUT,
+                    "Solicitud expirada antes de presentar el prompt en consola.",
+                    False,
+                )
+
+            started_clock = float(coordinator.clock_fn())
+            deadline_clock = float(request.created_at_monotonic) + float(request.ttl_seconds)
+            remaining_ttl_now = deadline_clock - started_clock
+            if remaining_ttl_now <= 0.0:
+                with self._cond:
+                    self._retired_nonces.add(nonce_key)
+                return (
+                    ApprovalDecisionStatus.TIMEOUT,
+                    "Solicitud expirada por TTL antes de leer respuesta en consola.",
+                    False,
+                )
+            budget_clock = min(effective_timeout, remaining_ttl_now)
+            remaining_after_wait = budget_clock
+
+            # Breve ventana de drenaje: si una lectura expirada previa acaba de desbloquearse
+            # justo antes de abrir esta solicitud, dejamos que el lector único descarte el valor huérfano.
+            with self._cond:
+                if self._in_flight_read and self._active_waiter is None and not self._closed:
+                    grace = min(0.005, remaining_after_wait * 0.1)
+                    if grace > 0.0:
+                        t0 = time.monotonic()
+                        self._cond.wait(timeout=grace)
+                        elapsed_grace = max(0.0, time.monotonic() - t0)
+                        remaining_after_wait = max(0.0005, remaining_after_wait - elapsed_grace)
+
+                if self._closed or channel_closed_fn():
+                    self._retired_nonces.add(nonce_key)
+                    return (
+                        ApprovalDecisionStatus.CHANNEL_UNAVAILABLE,
+                        "Canal de aprobación en consola cerrado; operación denegada.",
+                        False,
+                    )
+                nonce_was_retired = nonce_key in self._retired_nonces
+                attaching_to_in_flight = self._in_flight_read
+                must_require_nonce = bool(
+                    force_require_nonce or self._post_timeout_nonce_required or attaching_to_in_flight
+                )
+
+            if must_require_nonce:
+                prompt_text = (
+                    f"[Correlación estricta] ¿Confirmas autorizar la solicitud {request.prompt_nonce} "
+                    f"(plan {request.binding.plan_id})? Escriba 'aprobar {request.prompt_nonce}' "
+                    f"o [no/cancelar] > "
+                )
+            else:
+                prompt_text = (
+                    f"¿Confirmas explícitamente autorizar la solicitud {request.prompt_nonce} "
+                    f"(plan {request.binding.plan_id})? [si/no/cancelar o 'aprobar {request.prompt_nonce}'] > "
+                )
+
+            for line in formatted_lines:
+                output_fn(line)
+
+            with self._cond:
+                if self._closed or channel_closed_fn():
+                    self._retired_nonces.add(nonce_key)
+                    return (
+                        ApprovalDecisionStatus.CHANNEL_UNAVAILABLE,
+                        "Canal de aprobación en consola cerrado; operación denegada.",
+                        False,
+                    )
+                attached_existing_read = self._in_flight_read
+                must_require_nonce = bool(
+                    force_require_nonce or self._post_timeout_nonce_required or attached_existing_read
+                )
+                waiter = _ConsoleReadWaiter(
+                    request_id=request.request_id,
+                    prompt_nonce=request.prompt_nonce,
+                    require_nonce=must_require_nonce,
+                )
+                # Registramos el waiter ANTES de emitir `prompt_text` para eliminar cualquier
+                # ventana de carrera si el lector único despierta inmediatamente tras mostrarse el prompt.
+                self._active_waiter = waiter
+                if not attached_existing_read:
+                    if self._worker is None or not self._worker.is_alive():
+                        self._worker = threading.Thread(
+                            target=self._worker_loop,
+                            name=f"approval-console-reader-{id(self):x}",
+                            daemon=True,
+                        )
+                        self._worker.start()
+                    self._pending_prompt = prompt_text
+                    self._cond.notify_all()
+
+            if attached_existing_read:
+                # No invocamos `_input_fn` por segunda vez porque el lector único continúa esperando
+                # la línea física pendiente; emitimos el nuevo prompt por `output_fn` con su nonce único.
+                try:
+                    output_fn(prompt_text)
+                except Exception:
+                    with self._cond:
+                        if self._active_waiter is waiter:
+                            self._active_waiter = None
+                        self._retired_nonces.add(nonce_key)
+                    raise
+
+            with self._cond:
+                wait_deadline = time.monotonic() + remaining_after_wait
+                closed_mid_read = False
+                cancelled_mid_read = False
+                revoked_mid_read = False
+                while not waiter.completed:
+                    if self._closed or channel_closed_fn():
+                        closed_mid_read = True
+                        break
+                    live_state = coordinator.get_request_state(request.request_id)
+                    if live_state == ApprovalRequestLifecycleState.CANCELLED:
+                        cancelled_mid_read = True
+                        break
+                    if live_state == ApprovalRequestLifecycleState.REVOKED:
+                        revoked_mid_read = True
+                        break
+                    rem = wait_deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self._cond.wait(timeout=min(0.02, rem))
+
+                if not waiter.completed:
+                    if self._active_waiter is waiter:
+                        self._active_waiter = None
+                    self._pending_prompt = None
+                    if self._in_flight_read:
+                        self._tainted_in_flight = True
+                    self._post_timeout_nonce_required = True
+                    self._retired_nonces.add(nonce_key)
+                    if closed_mid_read:
+                        return (
+                            ApprovalDecisionStatus.CHANNEL_UNAVAILABLE,
+                            "Canal de aprobación en consola cerrado durante la espera; operación denegada.",
+                            False,
+                        )
+                    if cancelled_mid_read:
+                        return (
+                            ApprovalDecisionStatus.CANCELLED,
+                            "Solicitud cancelada durante la espera de confirmación en consola.",
+                            False,
+                        )
+                    if revoked_mid_read:
+                        return (
+                            ApprovalDecisionStatus.DENIED,
+                            "Solicitud revocada durante la espera de confirmación en consola.",
+                            False,
+                        )
+                    return (
+                        ApprovalDecisionStatus.TIMEOUT,
+                        f"Tiempo de espera agotado ({remaining_after_wait:.2f}s) esperando confirmación en consola.",
+                        False,
+                    )
+
+            ended_clock = float(coordinator.clock_fn())
+            if (ended_clock - started_clock) > budget_clock or ended_clock > deadline_clock:
+                with self._cond:
+                    self._post_timeout_nonce_required = True
+                    self._retired_nonces.add(nonce_key)
+                return (
+                    ApprovalDecisionStatus.TIMEOUT,
+                    "Respuesta recibida fuera de la ventana de tiempo permitida (respuesta tardía).",
+                    False,
+                )
+
+            if waiter.error is not None:
+                err_obj = waiter.error
+                with self._cond:
+                    self._retired_nonces.add(nonce_key)
+                if isinstance(err_obj, (EOFError, KeyboardInterrupt)):
+                    return (
+                        ApprovalDecisionStatus.CANCELLED,
+                        "Confirmación cancelada por EOF o interrupción de teclado.",
+                        False,
+                    )
+                if isinstance(err_obj, StopIteration):
+                    return (
+                        ApprovalDecisionStatus.NO_RESPONSE,
+                        "Flujo de entrada agotado sin respuesta explícita.",
+                        False,
+                    )
+                safe_detail = _sanitize_single_line(str(err_obj) or type(err_obj).__name__, max_len=160)
+                return (
+                    ApprovalDecisionStatus.CHANNEL_ERROR,
+                    f"Fallo al leer entrada en consola: {safe_detail}",
+                    False,
+                )
+
+            eff_require_nonce = bool(waiter.require_nonce or waiter.from_tainted_read)
+            status, reason, is_ambiguous = normalize_console_response(
+                waiter.raw_value,
+                expected_nonce=request.prompt_nonce,
+                require_nonce=eff_require_nonce,
+            )
+            if status == ApprovalDecisionStatus.APPROVED:
+                raw_parts = str(waiter.raw_value).strip().lower().split()
+                used_explicit_nonce = (
+                    len(raw_parts) == 2 and raw_parts[0] in _NONCE_AFFIRMATIVE_VERBS
+                )
+                if used_explicit_nonce or eff_require_nonce:
+                    with self._cond:
+                        if nonce_was_retired or nonce_key in self._retired_nonces:
+                            return (
+                                ApprovalDecisionStatus.DENIED,
+                                "El código de confirmación ya expiró, fue cancelado o fue utilizado previamente.",
+                                True,
+                            )
+                        self._retired_nonces.add(nonce_key)
+            return status, reason, is_ambiguous
+        finally:
+            self._request_lock.release()
+
+
+def _same_callable(left: Any, right: Any) -> bool:
+    """Compara identidad efectiva de callables (incluyendo métodos enlazados `obj.method`)."""
+    if left is right:
+        return True
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
+
+
 class ConsoleApprovalChannel(ApprovalChannel):
-    """Canal interactivo inicial de consola con presentación explícita, redacción y timeout real."""
+    """Canal interactivo inicial de consola con lector único exclusivo, redacción y timeout real."""
 
     def __init__(
         self,
@@ -1456,8 +1929,10 @@ class ConsoleApprovalChannel(ApprovalChannel):
         input_fn: Callable[[str], str] = input,
         output_fn: Callable[[str], None] = print,
         default_timeout_seconds: Optional[float] = None,
+        require_nonce: bool = False,
         coordinator: Optional[ApprovalCoordinator] = None,
         clock_fn: Callable[[], float] = time.monotonic,
+        _shared_stream_engine: Optional[_ConsoleStreamEngine] = None,
     ) -> None:
         super().__init__(coordinator=coordinator, clock_fn=clock_fn)
         if not callable(input_fn):
@@ -1468,12 +1943,22 @@ class ConsoleApprovalChannel(ApprovalChannel):
             default_timeout_seconds
         ):
             raise ValueError("default_timeout_seconds debe ser un número finito estrictamente positivo.")
+        if not isinstance(require_nonce, bool):
+            raise TypeError("require_nonce debe ser booleano.")
         self._input_fn: Callable[[str], str] = input_fn
         self._output_fn: Callable[[str], None] = output_fn
         self._default_timeout_seconds: Optional[float] = (
             float(default_timeout_seconds) if default_timeout_seconds is not None else None
         )
-        self._io_lock: threading.Lock = threading.Lock()
+        self._require_nonce: bool = require_nonce
+        self._closed_local: bool = False
+        if (
+            isinstance(_shared_stream_engine, _ConsoleStreamEngine)
+            and _same_callable(_shared_stream_engine.input_fn, input_fn)
+        ):
+            self._stream_engine: _ConsoleStreamEngine = _shared_stream_engine
+        else:
+            self._stream_engine = _ConsoleStreamEngine(input_fn)
 
     @property
     def channel_name(self) -> str:
@@ -1481,7 +1966,76 @@ class ConsoleApprovalChannel(ApprovalChannel):
 
     @property
     def is_interactive(self) -> bool:
-        return True
+        return not self.is_closed
+
+    @property
+    def input_fn(self) -> Callable[[str], str]:
+        return self._input_fn
+
+    @property
+    def output_fn(self) -> Callable[[str], None]:
+        return self._output_fn
+
+    @property
+    def default_timeout_seconds(self) -> Optional[float]:
+        return self._default_timeout_seconds
+
+    @property
+    def is_closed(self) -> bool:
+        return bool(self._closed_local or self._stream_engine.is_closed)
+
+    @property
+    def active_reader_count(self) -> int:
+        """Cantidad de hilos lectores activos sobre el flujo de consola (`0` o `1`, nunca `> 1`)."""
+        return self._stream_engine.active_reader_count
+
+    @property
+    def has_pending_read(self) -> bool:
+        """Indica si existe una lectura física aún pendiente sobre `input_fn`."""
+        return self._stream_engine.has_pending_read
+
+    @property
+    def requires_nonce_confirmation(self) -> bool:
+        """Indica si el canal exige correlación estricta por `prompt_nonce` para aprobar."""
+        return bool(self._require_nonce or self._stream_engine.requires_nonce_confirmation)
+
+    def close(self) -> None:
+        """Cierra el canal y su motor de flujo despertando de inmediato cualquier espera activa."""
+        self._closed_local = True
+        self._stream_engine.close()
+
+    def clone(
+        self,
+        *,
+        input_fn: Optional[Callable[[str], str]] = None,
+        output_fn: Optional[Callable[[str], None]] = None,
+        default_timeout_seconds: Any = _UNSET,
+    ) -> "ConsoleApprovalChannel":
+        """Clona el canal preservando timeout, coordinador y estado de aislamiento F01 (I01)."""
+        eff_in = input_fn if input_fn is not None else self._input_fn
+        eff_out = output_fn if output_fn is not None else self._output_fn
+        eff_timeout = (
+            self._default_timeout_seconds
+            if default_timeout_seconds is _UNSET
+            else default_timeout_seconds
+        )
+        shared_engine = self._stream_engine if _same_callable(eff_in, self._input_fn) else None
+        cloned = ConsoleApprovalChannel(
+            input_fn=eff_in,
+            output_fn=eff_out,
+            default_timeout_seconds=eff_timeout,
+            require_nonce=self.requires_nonce_confirmation,
+            coordinator=self._coordinator,
+            clock_fn=self._coordinator.clock_fn,
+            _shared_stream_engine=shared_engine,
+        )
+        if shared_engine is None:
+            cloned._stream_engine.seed_retired_nonces(
+                self._stream_engine.snapshot_retired_nonces()
+            )
+        if self.is_closed:
+            cloned.close()
+        return cloned
 
     def format_request_lines(self, request: ApprovalRequest) -> list[str]:
         """Construye las líneas legibles y sanitizadas para mostrar la operación concreta al usuario."""
@@ -1514,7 +2068,7 @@ class ConsoleApprovalChannel(ApprovalChannel):
                 f"Ejecución N5: {b.execution_id} | Operaciones: {', '.join(b.operation_ids)}"
             )
         for item in request.items:
-            scope_part = f" | alcance={_sanitize_single_line(item.scope_detail, max_len=140)}" if item.scope_detail else ""
+            scope_part = f" | alcance={_sanitize_single_line(item.scope_detail, max_len=260)}" if item.scope_detail else ""
             lines.append(
                 f"  - [{item.item_id}] {_sanitize_single_line(item.title, max_len=140)} | "
                 f"op={_sanitize_single_line(item.operation_name, max_len=80)} | "
@@ -1529,6 +2083,13 @@ class ConsoleApprovalChannel(ApprovalChannel):
         *,
         timeout_seconds: float,
     ) -> tuple[ApprovalDecisionStatus, str, bool]:
+        if self.is_closed:
+            return (
+                ApprovalDecisionStatus.CHANNEL_UNAVAILABLE,
+                "Canal de aprobación en consola cerrado; operación denegada.",
+                False,
+            )
+
         effective_timeout = float(timeout_seconds)
         if self._default_timeout_seconds is not None:
             effective_timeout = min(effective_timeout, self._default_timeout_seconds)
@@ -1539,112 +2100,16 @@ class ConsoleApprovalChannel(ApprovalChannel):
                 False,
             )
 
-        prompt_text = (
-            f"¿Confirmas explícitamente autorizar la solicitud {request.prompt_nonce} "
-            f"(plan {request.binding.plan_id})? [si/no/cancelar] > "
+        formatted_lines = self.format_request_lines(request)
+        return self._stream_engine.collect_response(
+            request,
+            coordinator=self._coordinator,
+            output_fn=self._output_fn,
+            formatted_lines=formatted_lines,
+            effective_timeout=effective_timeout,
+            force_require_nonce=self._require_nonce,
+            channel_closed_fn=lambda: self._closed_local,
         )
-
-        # Serializamos el acceso a consola para impedir que dos prompts concurrentes
-        # mezclen sus lecturas o que una respuesta satisfaga a una solicitud equivocada.
-        lock_acquired = self._io_lock.acquire(timeout=effective_timeout)
-        if not lock_acquired:
-            return (
-                ApprovalDecisionStatus.TIMEOUT,
-                "Tiempo de espera agotado aguardando turno exclusivo del canal de consola.",
-                False,
-            )
-
-        try:
-            # Si la solicitud fue cancelada o expiró mientras esperaba el lock de consola, abortar antes de leer.
-            current_state = self._coordinator.get_request_state(request.request_id)
-            if current_state == ApprovalRequestLifecycleState.CANCELLED:
-                return (
-                    ApprovalDecisionStatus.CANCELLED,
-                    "Solicitud cancelada antes de presentar el prompt en consola.",
-                    False,
-                )
-            if current_state == ApprovalRequestLifecycleState.EXPIRED:
-                return (
-                    ApprovalDecisionStatus.TIMEOUT,
-                    "Solicitud expirada antes de presentar el prompt en consola.",
-                    False,
-                )
-
-            started_clock = float(self._coordinator.clock_fn())
-            remaining_after_wait = effective_timeout
-            deadline_clock = float(request.created_at_monotonic) + float(request.ttl_seconds)
-            remaining_ttl_now = deadline_clock - started_clock
-            if remaining_ttl_now <= 0.0:
-                return (
-                    ApprovalDecisionStatus.TIMEOUT,
-                    "Solicitud expirada por TTL antes de leer respuesta en consola.",
-                    False,
-                )
-            remaining_after_wait = min(remaining_after_wait, remaining_ttl_now)
-
-            for line in self.format_request_lines(request):
-                self._output_fn(line)
-
-            box: dict[str, Any] = {}
-            done_event = threading.Event()
-
-            def _reader() -> None:
-                try:
-                    box["value"] = self._input_fn(prompt_text)
-                except BaseException as exc:  # Captura EOFError y KeyboardInterrupt en el hilo lector.
-                    box["error"] = exc
-                finally:
-                    done_event.set()
-
-            reader_thread = threading.Thread(
-                target=_reader,
-                name=f"approval-console-{request.prompt_nonce}",
-                daemon=True,
-            )
-            reader_thread.start()
-            finished_in_time = done_event.wait(timeout=remaining_after_wait)
-            if not finished_in_time:
-                return (
-                    ApprovalDecisionStatus.TIMEOUT,
-                    f"Tiempo de espera agotado ({remaining_after_wait:.2f}s) esperando confirmación en consola.",
-                    False,
-                )
-
-            ended_clock = float(self._coordinator.clock_fn())
-            if (ended_clock - started_clock) > remaining_after_wait or ended_clock > deadline_clock:
-                return (
-                    ApprovalDecisionStatus.TIMEOUT,
-                    "Respuesta recibida fuera de la ventana de tiempo permitida (respuesta tardía).",
-                    False,
-                )
-
-            if "error" in box:
-                err_obj = box["error"]
-                if isinstance(err_obj, (EOFError, KeyboardInterrupt)):
-                    return (
-                        ApprovalDecisionStatus.CANCELLED,
-                        "Confirmación cancelada por EOF o interrupción de teclado.",
-                        False,
-                    )
-                if isinstance(err_obj, StopIteration):
-                    return (
-                        ApprovalDecisionStatus.NO_RESPONSE,
-                        "Flujo de entrada agotado sin respuesta explícita.",
-                        False,
-                    )
-                safe_detail = _sanitize_single_line(str(err_obj) or type(err_obj).__name__, max_len=160)
-                return (
-                    ApprovalDecisionStatus.CHANNEL_ERROR,
-                    f"Fallo al leer entrada en consola: {safe_detail}",
-                    False,
-                )
-
-            return normalize_console_response(
-                box.get("value"),
-                expected_nonce=request.prompt_nonce,
-            )
-        finally:
-            self._io_lock.release()
 
 
 class VoiceApprovalChannel(ApprovalChannel):
@@ -1797,9 +2262,11 @@ __all__ = [
     "ApprovalTargetBinding",
     "ApprovalTargetKind",
     "ConsoleApprovalChannel",
+    "PROCESS_APPROVAL_SESSION_ID",
     "UnavailableApprovalChannel",
     "VoiceApprovalChannel",
     "compute_parameters_fingerprint",
+    "get_process_approval_session_id",
     "normalize_console_response",
     "resolve_approval_channel",
 ]

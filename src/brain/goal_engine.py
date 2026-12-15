@@ -71,6 +71,7 @@ class GoalEngine:
         memory_capture_service: Optional[Any] = None,
         memory_engine: Optional[Any] = None,
         approval_channel: Optional[Any] = None,
+        approval_session_id: Optional[str] = None,
         is_private_mode_fn: Optional[Callable[[], bool]] = None,
         allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
         mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = None,
@@ -130,6 +131,7 @@ class GoalEngine:
             memory_bridge=self.memory_bridge,
             brain_manager=brain_manager,
             approval_channel=approval_channel,
+            approval_session_id=approval_session_id,
             is_private_mode_fn=lambda: self.is_private_mode,
             allow_history_in_private_fn=lambda: self.allow_history_in_private,
             mutable_allowed_fn=self._mutable_allowed_fn,
@@ -632,6 +634,16 @@ class GoalEngine:
             target_plan.is_ephemeral_private = True
 
         self._prepare_n8_context_for_execution(target_plan, force_resume_refresh=True)
+        stale_ids = target_plan.invalidate_stale_session_approvals(
+            self.supervisor.approval_session_id
+        )
+        if stale_ids:
+            target_plan.record_event(
+                "stale_session_approval_invalidated",
+                "Aprobaciones sensibles previas invalidadas al reanudar en una nueva sesión/proceso.",
+                to_status=target_plan.goal.status.value,
+                details={"invalidated_task_ids": stale_ids},
+            )
         store = self.active_goal_store
         if store is not None:
             store.save_plan(target_plan, set_active=True)

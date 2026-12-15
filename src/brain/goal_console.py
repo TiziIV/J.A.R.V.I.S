@@ -88,16 +88,20 @@ class GoalConsoleHandler:
         active_in: Callable[[str], str],
         active_out: Callable[[str], None],
     ) -> Any:
-        """Selecciona el `ApprovalChannel` de sesión respetando overrides de E/S en consola."""
+        """Selecciona el `ApprovalChannel` de sesión preservando timeout y aislamiento F01 (I01)."""
         if self._approval_channel is not None:
-            if isinstance(self._approval_channel, ConsoleApprovalChannel) and (
-                active_in is not self._input_fn or active_out is not self._output_fn
-            ):
-                return ConsoleApprovalChannel(
-                    input_fn=active_in,
-                    output_fn=active_out,
-                    coordinator=self._approval_channel.coordinator,
+            if isinstance(self._approval_channel, ConsoleApprovalChannel):
+                same_in = active_in is self._approval_channel.input_fn or bool(
+                    active_in == self._approval_channel.input_fn
                 )
+                same_out = active_out is self._approval_channel.output_fn or bool(
+                    active_out == self._approval_channel.output_fn
+                )
+                if not (same_in and same_out):
+                    return self._approval_channel.clone(
+                        input_fn=active_in,
+                        output_fn=active_out,
+                    )
             return self._approval_channel
         return ConsoleApprovalChannel(
             input_fn=active_in,

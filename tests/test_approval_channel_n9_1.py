@@ -26,8 +26,11 @@ Cubre de forma determinista y aislada (sin tocar `data/` real ni `jarvis_system.
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
+import logging
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
@@ -47,7 +50,10 @@ from src.brain.brain_manager import BrainManager
 from src.brain.chain_orchestrator import (
     ApprovalBindingError,
     ChainOrchestrator,
+    ChangeOperation,
+    ChangePlan,
     PolicyValidationError,
+    TransactionManager,
 )
 from src.brain.goal_engine import GoalEngine
 from src.brain.goal_models import (
@@ -64,6 +70,7 @@ from src.brain.goal_models import (
 from src.brain.goal_persistence import EphemeralGoalStore, GoalStore
 from src.brain.memory import ConversationMemory
 from src.runtime import (
+    PROCESS_APPROVAL_SESSION_ID,
     ApprovalChannel,
     ApprovalCoordinator,
     ApprovalDecision,
@@ -79,9 +86,48 @@ from src.runtime import (
     VoiceApprovalChannel,
     compute_parameters_fingerprint,
     evaluate_runtime_startup,
+    get_process_approval_session_id,
     resolve_approval_channel,
 )
 from src.tools.skill_manager import SkillManager
+
+
+_PROTECTED_REPO_RELATIVE_PATHS: tuple[str, ...] = (
+    ".env",
+    "data/memory_store.json",
+    "data/file_editor_audit.jsonl",
+    "data/experiences.db",
+    "data/goals",
+    "data/transactions",
+    "jarvis_system.log",
+    "prompts_history.txt",
+)
+
+
+def _snapshot_protected_paths() -> dict[str, tuple[bool, int, str]]:
+    """Calcula `(exists, size_bytes, sha256_upper)` determinista sobre archivos/directorios reales protegidos."""
+    base_dir = Path(settings.BASE_DIR).resolve()
+    snap: dict[str, tuple[bool, int, str]] = {}
+    for rel in _PROTECTED_REPO_RELATIVE_PATHS:
+        target = (base_dir / rel).resolve()
+        if not target.exists():
+            snap[rel] = (False, 0, "")
+            continue
+        if target.is_file():
+            raw = target.read_bytes()
+            snap[rel] = (True, len(raw), hashlib.sha256(raw).hexdigest().upper())
+            continue
+        entries = sorted(p for p in target.rglob("*") if p.is_file())
+        agg = hashlib.sha256()
+        total_bytes = 0
+        for item in entries:
+            item_bytes = item.read_bytes()
+            total_bytes += len(item_bytes)
+            rel_item = item.relative_to(target).as_posix()
+            item_digest = hashlib.sha256(item_bytes).hexdigest().upper()
+            agg.update(f"{rel_item}:{len(item_bytes)}:{item_digest}\n".encode("utf-8"))
+        snap[rel] = (True, total_bytes, agg.hexdigest().upper())
+    return snap
 
 
 class _FakeClock:
@@ -200,39 +246,136 @@ def _make_sample_request(
 class ApprovalChannelN91TestCase(unittest.TestCase):
     """Valida `ApprovalChannel`, consola, voz, garantías criptográficas/ciclo de vida e integración N5/N6."""
 
+    _class_baseline_snapshot: dict[str, tuple[bool, int, str]] = {}
+    _temp_dir_existed_before: bool = False
+    _temp_isolated_existed_before: bool = False
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        base_dir = Path(settings.BASE_DIR).resolve()
+        cls._temp_dir_existed_before = (base_dir / "temp").exists()
+        cls._temp_isolated_existed_before = (base_dir / "temp" / "jarvis_test_isolated").exists()
+        cls._class_baseline_snapshot = _snapshot_protected_paths()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            base_dir = Path(settings.BASE_DIR).resolve()
+            temp_isolated = base_dir / "temp" / "jarvis_test_isolated"
+            temp_root = base_dir / "temp"
+            if not cls._temp_isolated_existed_before and temp_isolated.exists():
+                try:
+                    if not any(temp_isolated.iterdir()):
+                        temp_isolated.rmdir()
+                except OSError:
+                    pass
+            if not cls._temp_dir_existed_before and temp_root.exists():
+                try:
+                    if not any(temp_root.iterdir()):
+                        temp_root.rmdir()
+                except OSError:
+                    pass
+            final_snapshot = _snapshot_protected_paths()
+            if final_snapshot != cls._class_baseline_snapshot:
+                raise AssertionError(
+                    "F05 violado: archivos protegidos alterados durante la ejecución de la suite.\n"
+                    f"Antes: {cls._class_baseline_snapshot}\nDespués: {final_snapshot}"
+                )
+        finally:
+            super().tearDownClass()
+
     def setUp(self) -> None:
+        self._test_baseline_snapshot = _snapshot_protected_paths()
         self._ext_tmp = tempfile.TemporaryDirectory(prefix="jarvis_n91_approval_")
-        self.ext_root = Path(self._ext_tmp.name)
+        self.ext_root = Path(self._ext_tmp.name).resolve()
         self.workspace_dir = self.ext_root / "workspace"
         self.backup_dir = self.ext_root / "backups"
         self.journal_dir = self.ext_root / "transactions"
         self.export_dir = self.ext_root / "exports"
         self.db_path = self.ext_root / "memory" / "experiences.db"
         self.audit_file = self.ext_root / "file_editor_audit.jsonl"
+        self.isolated_log_file = self.ext_root / "isolated_jarvis_system.log"
         for d in (self.workspace_dir, self.backup_dir, self.export_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        # Directorio aislado permitido por GoalStore cuando JARVIS_ENV=test requiere persistencia N6.
-        self.repo_isolated_root = (
-            settings.BASE_DIR
-            / "temp"
-            / "jarvis_test_isolated"
-            / f"n91_t3_{uuid.uuid4().hex[:10]}"
+        # Redirigimos temporalmente cualquier FileHandler de `JARVIS` que apunte fuera de `self.ext_root`
+        # para garantizar 0 escrituras en `jarvis_system.log` incluso sin `JARVIS_ENV=test` ni `sitecustomize.py`.
+        self._jarvis_logger = logging.getLogger("JARVIS")
+        self._saved_logger_handlers = list(self._jarvis_logger.handlers)
+        self._isolated_file_handler = logging.FileHandler(
+            self.isolated_log_file, encoding="utf-8"
         )
+        safe_handlers: list[logging.Handler] = []
+        for h in self._saved_logger_handlers:
+            if isinstance(h, logging.FileHandler):
+                try:
+                    Path(h.baseFilename).resolve().relative_to(self.ext_root)
+                    safe_handlers.append(h)
+                except ValueError:
+                    continue
+            else:
+                safe_handlers.append(h)
+        safe_handlers.append(self._isolated_file_handler)
+        self._jarvis_logger.handlers = safe_handlers
+
+        # Directorio aislado compatible tanto con ejecución standalone limpia como con `JARVIS_ENV=test`
+        # (respetando `JARVIS_TEST_TEMP_ROOT` si un runner externo lo fijó).
+        base_authorized = (Path(settings.BASE_DIR) / "temp" / "jarvis_test_isolated").resolve()
+        configured_env_root = os.environ.get("JARVIS_TEST_TEMP_ROOT", "").strip()
+        parent_isolated = base_authorized
+        if configured_env_root:
+            candidate_root = Path(configured_env_root).resolve()
+            try:
+                candidate_root.relative_to(base_authorized)
+                parent_isolated = candidate_root
+            except ValueError:
+                parent_isolated = base_authorized
+
+        self.repo_isolated_root = parent_isolated / f"n91_t3_{uuid.uuid4().hex[:10]}"
         self.repo_isolated_root.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self) -> None:
-        shutil.rmtree(self.repo_isolated_root, ignore_errors=True)
-        self._ext_tmp.cleanup()
+        try:
+            self._jarvis_logger.handlers = self._saved_logger_handlers
+            try:
+                self._isolated_file_handler.close()
+            except Exception:
+                pass
+            shutil.rmtree(self.repo_isolated_root, ignore_errors=True)
+            self._ext_tmp.cleanup()
+        finally:
+            after_snapshot = _snapshot_protected_paths()
+            self.assertEqual(
+                after_snapshot,
+                self._test_baseline_snapshot,
+                msg="F05: el test modificó archivos reales protegidos del repositorio.",
+            )
+
+    def _make_isolated_conversation_memory(
+        self,
+        name: str = "conv_memory.json",
+        *,
+        max_turns: int = 4,
+    ) -> ConversationMemory:
+        """Construye `ConversationMemory` con `storage_file` temporal explícito (seguro sin `JARVIS_ENV=test`)."""
+        mem_dir = self.repo_isolated_root / "conversation_memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        return ConversationMemory(
+            max_turns=max_turns,
+            storage_file=str(mem_dir / name),
+        )
 
     def _build_isolated_skill_manager_and_orchestrator(
         self,
     ) -> tuple[SkillManager, FileEditorSkill, ChainOrchestrator]:
+        isolated_audit = AuditLogger(log_file=self.audit_file)
+        isolated_backup = BackupManager(audit_logger=isolated_audit)
         fe = FileEditorSkill(
             authorized_roots=[self.workspace_dir, self.backup_dir],
             backup_dir=self.backup_dir,
-            audit_logger=AuditLogger(log_file=self.audit_file),
-            backup_manager=BackupManager(),
+            audit_logger=isolated_audit,
+            backup_manager=isolated_backup,
         )
         doc_skill = DocumentExportSkill(allowed_roots=[self.export_dir])
         sm = SkillManager(
@@ -242,9 +385,11 @@ class ApprovalChannelN91TestCase(unittest.TestCase):
                 "system_time": TimeSkill(),
             }
         )
+        tx_mgr = TransactionManager(fe, journal_dir=self.journal_dir)
         orch = ChainOrchestrator(
             file_editor=fe,
             skill_manager=sm,
+            transaction_manager=tx_mgr,
             journal_dir=self.journal_dir,
         )
         return sm, fe, orch
@@ -1123,7 +1268,7 @@ class ApprovalChannelN91TestCase(unittest.TestCase):
         bm_blocked = BrainManager(
             initial_mode="AUTO",
             skill_manager=sm,
-            memory=ConversationMemory(max_turns=4),
+            memory=self._make_isolated_conversation_memory("conv_mem_18_blocked.json"),
             lazy_init=True,
         )
         startup_blk = evaluate_runtime_startup(
@@ -1342,7 +1487,7 @@ class ApprovalChannelN91TestCase(unittest.TestCase):
         bm = BrainManager(
             initial_mode="AUTO",
             skill_manager=sm,
-            memory=ConversationMemory(max_turns=4),
+            memory=self._make_isolated_conversation_memory("conv_mem_20_console.json"),
             lazy_init=True,
         )
         outputs: list[str] = []
@@ -1359,19 +1504,15 @@ class ApprovalChannelN91TestCase(unittest.TestCase):
                 "salir",
             ]
         )
-        with patch.dict(
-            os.environ,
-            {"JARVIS_ENV": "test", "JARVIS_TEST_TEMP_ROOT": str(self.repo_isolated_root)},
-        ):
-            jarvis_main.run_console_session(
-                bm,
-                enable_tts=False,
-                input_fn=lambda _p: next(script),
-                output_fn=outputs.append,
-                orchestrator=orch,
-                journal_dir=self.journal_dir,
-                db_path=self.db_path,
-            )
+        jarvis_main.run_console_session(
+            bm,
+            enable_tts=False,
+            input_fn=lambda _p: next(script),
+            output_fn=outputs.append,
+            orchestrator=orch,
+            journal_dir=self.journal_dir,
+            db_path=self.db_path,
+        )
 
         joined = "\n".join(outputs)
         self.assertIsInstance(bm.approval_channel, ConsoleApprovalChannel)
@@ -1462,6 +1603,13 @@ class ApprovalChannelN91TestCase(unittest.TestCase):
                 self.calls.append(dict(kwargs))
                 return "Documento exportado en doble aislado."
 
+        isolated_audit_21 = AuditLogger(log_file=self.audit_file)
+        fe_21 = FileEditorSkill(
+            authorized_roots=[self.workspace_dir, self.backup_dir],
+            backup_dir=self.backup_dir,
+            audit_logger=isolated_audit_21,
+            backup_manager=BackupManager(audit_logger=isolated_audit_21),
+        )
         export_double = _TrustedExportDouble()
         trusted_registry = ToolRegistry.default_core_registry().with_trusted_test_bindings(
             {"document_export": _TrustedExportDouble}
@@ -1469,6 +1617,7 @@ class ApprovalChannelN91TestCase(unittest.TestCase):
         sm = SkillManager(
             registry=trusted_registry,
             core_skill_overrides={
+                "file_editor": fe_21,
                 "document_export": export_double,
                 "system_time": TimeSkill(),
             },
@@ -1522,6 +1671,1004 @@ class ApprovalChannelN91TestCase(unittest.TestCase):
         )
         self.assertIn("completed", reply_ok.lower())
         self.assertEqual(len(export_double.calls), 1)
+
+    # ==================================================================
+    # GRUPO F — REMEDIACIÓN AUDITORÍA ARGON (F01, F05, I01, F03, F02)
+    # ==================================================================
+
+    def test_22_f01_timeout_accumulation_single_reader_and_state(self) -> None:
+        """F01 (§4.3.A): Cuatro timeouts consecutivos sobre Queue bloqueante real nunca acumulan 4 hilos lectores."""
+        input_queue: queue.Queue[str] = queue.Queue()
+        printed: list[str] = []
+        ch = ConsoleApprovalChannel(
+            input_fn=lambda _p: input_queue.get(),
+            output_fn=printed.append,
+        )
+        engine_tag = f"approval-console-reader-{id(ch._stream_engine):x}"
+
+        try:
+            self.assertEqual(ch.active_reader_count, 0)
+            self.assertFalse(ch.has_pending_read)
+            self.assertFalse(ch.requires_nonce_confirmation)
+
+            for idx in range(1, 5):
+                req = _make_sample_request(
+                    request_id=f"req_f01_accum_{idx:02d}",
+                    prompt_nonce=f"acc00{idx:03d}",
+                    created_at=ch.coordinator.clock_fn(),
+                    ttl_seconds=30.0,
+                    prompt_timeout_seconds=0.04,
+                )
+                dec = ch.request_approval(req)
+                self.assertFalse(dec.approved)
+                self.assertEqual(dec.status, ApprovalDecisionStatus.TIMEOUT)
+                # Sin liberar manualmente la cola: solo existe 1 lector activo en todo momento.
+                self.assertEqual(ch.active_reader_count, 1)
+                self.assertTrue(ch.has_pending_read)
+                self.assertTrue(ch.requires_nonce_confirmation)
+                live_readers = [
+                    t for t in threading.enumerate() if t.is_alive() and t.name == engine_tag
+                ]
+                self.assertEqual(len(live_readers), 1)
+        finally:
+            ch.close()
+            input_queue.put("no")
+
+    def test_23_f01_expired_request_never_steals_subsequent_response(self) -> None:
+        """F01 (§4.3.B): Una solicitud expirada con lectura aún bloqueada jamás roba la respuesta de la siguiente."""
+        input_queue: queue.Queue[str] = queue.Queue()
+        prompt_ready_2 = threading.Event()
+        prompt_ready_4 = threading.Event()
+        printed: list[str] = []
+
+        def _signal_steal(text: str) -> None:
+            if "bb22bb22" in text and ">" in text:
+                prompt_ready_2.set()
+            if "dd44dd44" in text and ">" in text:
+                prompt_ready_4.set()
+
+        def _capture_output(line: str) -> None:
+            printed.append(line)
+            _signal_steal(line)
+
+        def _read_steal(prompt: str) -> str:
+            _signal_steal(prompt)
+            return input_queue.get()
+
+        ch = ConsoleApprovalChannel(
+            input_fn=_read_steal,
+            output_fn=_capture_output,
+        )
+
+        try:
+            # 1) Bloqueamos lectura real en req1 y dejamos que expire SIN desbloquear input_queue.
+            req1 = _make_sample_request(
+                request_id="req_f01_steal_01",
+                prompt_nonce="aa11aa11",
+                binding=_make_sample_binding(plan_id="plan-steal-1"),
+                created_at=ch.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=0.05,
+            )
+            dec1 = ch.request_approval(req1)
+            self.assertFalse(dec1.approved)
+            self.assertEqual(dec1.status, ApprovalDecisionStatus.TIMEOUT)
+            self.assertEqual(ch.active_reader_count, 1)
+            self.assertTrue(ch.has_pending_read)
+
+            # 2) Iniciamos req2 inmediatamente (sin haber liberado req1) y enviamos UNA sola respuesta para req2.
+            req2 = _make_sample_request(
+                request_id="req_f01_steal_02",
+                prompt_nonce="bb22bb22",
+                binding=_make_sample_binding(plan_id="plan-steal-2"),
+                created_at=ch.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=1.5,
+            )
+            holder_2: dict[str, ApprovalDecision] = {}
+
+            def _run_req2() -> None:
+                holder_2["dec"] = ch.request_approval(req2)
+
+            t2 = threading.Thread(target=_run_req2, daemon=True)
+            t2.start()
+            self.assertTrue(prompt_ready_2.wait(timeout=1.0))
+            self.assertEqual(ch.active_reader_count, 1)
+
+            input_queue.put("aprobar bb22bb22")
+            t2.join(timeout=1.5)
+            self.assertFalse(t2.is_alive())
+            dec2 = holder_2["dec"]
+            self.assertTrue(dec2.approved)
+            self.assertEqual(dec2.status, ApprovalDecisionStatus.APPROVED)
+            ok_consume, _ = ch.consume_decision(dec2, expected_binding=req2.binding)
+            self.assertTrue(ok_consume)
+            self.assertEqual(
+                ch.coordinator.get_request_state(req1.request_id),
+                ApprovalRequestLifecycleState.EXPIRED,
+            )
+
+            # 3) Repetimos con rechazo explícito ("no") tras otro timeout sin liberación previa.
+            req3 = _make_sample_request(
+                request_id="req_f01_steal_03",
+                prompt_nonce="cc33cc33",
+                binding=_make_sample_binding(plan_id="plan-steal-3"),
+                created_at=ch.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=0.05,
+            )
+            dec3 = ch.request_approval(req3)
+            self.assertEqual(dec3.status, ApprovalDecisionStatus.TIMEOUT)
+
+            req4 = _make_sample_request(
+                request_id="req_f01_steal_04",
+                prompt_nonce="dd44dd44",
+                binding=_make_sample_binding(plan_id="plan-steal-4"),
+                created_at=ch.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=1.5,
+            )
+            holder_4: dict[str, ApprovalDecision] = {}
+            t4 = threading.Thread(
+                target=lambda: holder_4.setdefault("dec", ch.request_approval(req4)),
+                daemon=True,
+            )
+            t4.start()
+            self.assertTrue(prompt_ready_4.wait(timeout=1.0))
+            input_queue.put("no")
+            t4.join(timeout=1.5)
+            self.assertFalse(t4.is_alive())
+            self.assertFalse(holder_4["dec"].approved)
+            self.assertEqual(holder_4["dec"].status, ApprovalDecisionStatus.DENIED)
+        finally:
+            ch.close()
+            input_queue.put("no")
+
+    def test_24_f01_late_affirmative_never_approves_new_request_and_nonce_rules(self) -> None:
+        """F01 (§4.3.C y §4.4): Reproducción Argon — respuesta afirmativa tardía ('sí') jamás aprueba otra solicitud."""
+        input_queue: queue.Queue[str] = queue.Queue()
+        active_nonce_ready: dict[str, threading.Event] = {}
+
+        def _signal_late(text: str) -> None:
+            for nonce_val, ev in list(active_nonce_ready.items()):
+                if nonce_val in text and ">" in text:
+                    ev.set()
+
+        def _read_late(prompt: str) -> str:
+            _signal_late(prompt)
+            return input_queue.get()
+
+        ch = ConsoleApprovalChannel(
+            input_fn=_read_late,
+            output_fn=_signal_late,
+        )
+
+        try:
+            # Solicitud 1 expira dejando su lectura real bloqueada en input_queue.get().
+            req1 = _make_sample_request(
+                request_id="req_f01_late_01",
+                prompt_nonce="1111aaaa",
+                binding=_make_sample_binding(plan_id="plan-late-1"),
+                created_at=ch.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=0.05,
+            )
+            dec1 = ch.request_approval(req1)
+            self.assertFalse(dec1.approved)
+            self.assertEqual(dec1.status, ApprovalDecisionStatus.TIMEOUT)
+            self.assertTrue(ch.requires_nonce_confirmation)
+
+            # Probamos respuestas afirmativas simples tardías y el nonce expirado de req1 contra nuevas solicitudes.
+            rejected_late_inputs = [
+                ("2222bbbb", "sí"),
+                ("3333cccc", "s"),
+                ("4444dddd", "aprobar"),
+                ("5555eeee", "aprobar 1111aaaa"),
+            ]
+            for idx, (new_nonce, late_payload) in enumerate(rejected_late_inputs, start=2):
+                ev = threading.Event()
+                active_nonce_ready[new_nonce] = ev
+                req_new = _make_sample_request(
+                    request_id=f"req_f01_late_{idx:02d}",
+                    prompt_nonce=new_nonce,
+                    binding=_make_sample_binding(plan_id=f"plan-late-{idx}"),
+                    created_at=ch.coordinator.clock_fn(),
+                    ttl_seconds=30.0,
+                    prompt_timeout_seconds=1.5,
+                )
+                box: dict[str, ApprovalDecision] = {}
+                worker = threading.Thread(
+                    target=lambda r=req_new, b=box: b.setdefault("dec", ch.request_approval(r)),
+                    daemon=True,
+                )
+                worker.start()
+                self.assertTrue(ev.wait(timeout=1.0))
+                input_queue.put(late_payload)
+                worker.join(timeout=1.5)
+                self.assertFalse(worker.is_alive())
+                dec_new = box["dec"]
+                self.assertFalse(dec_new.approved, msg=f"No debía aprobar con '{late_payload}'")
+                self.assertEqual(dec_new.status, ApprovalDecisionStatus.DENIED)
+                self.assertTrue(dec_new.ambiguous_input)
+
+            # Confirmación explícita vinculada con nonce vigente SÍ aprueba una vez, pero ese nonce no puede reutilizarse.
+            valid_nonce = "6666ffff"
+            input_queue.put(f"aprobar {valid_nonce}")
+            req_valid = _make_sample_request(
+                request_id="req_f01_nonce_once_01",
+                prompt_nonce=valid_nonce,
+                binding=_make_sample_binding(plan_id="plan-nonce-once-1"),
+                created_at=ch.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=1.0,
+            )
+            dec_valid = ch.request_approval(req_valid)
+            self.assertTrue(dec_valid.approved)
+
+            input_queue.put(f"aprobar {valid_nonce}")
+            req_replay_nonce = _make_sample_request(
+                request_id="req_f01_nonce_once_02",
+                prompt_nonce=valid_nonce,
+                binding=_make_sample_binding(plan_id="plan-nonce-once-2"),
+                created_at=ch.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=1.0,
+            )
+            dec_replay_nonce = ch.request_approval(req_replay_nonce)
+            self.assertFalse(dec_replay_nonce.approved)
+            self.assertEqual(dec_replay_nonce.status, ApprovalDecisionStatus.DENIED)
+        finally:
+            ch.close()
+            input_queue.put("no")
+
+    def test_25_f01_concurrent_requests_errors_cancel_close_and_recovery(self) -> None:
+        """F01 (§4.3.D, E, F): Serialización concurrente, errores de entrada, cancelación/cierre y recuperación."""
+        # --- D1: Dos solicitudes concurrentes se serializan estrictamente sin mezclar respuestas ---
+        q_conc: queue.Queue[str] = queue.Queue()
+        ev_a = threading.Event()
+        ev_b = threading.Event()
+
+        def _signal_conc(text: str) -> None:
+            if "aaaa1010" in text and ">" in text:
+                ev_a.set()
+            if "bbbb2020" in text and ">" in text:
+                ev_b.set()
+
+        def _read_conc(prompt: str) -> str:
+            _signal_conc(prompt)
+            return q_conc.get()
+
+        ch_conc = ConsoleApprovalChannel(
+            input_fn=_read_conc,
+            output_fn=_signal_conc,
+        )
+        try:
+            req_a = _make_sample_request(
+                request_id="req_f01_conc_A",
+                prompt_nonce="aaaa1010",
+                binding=_make_sample_binding(plan_id="plan-conc-serial-A"),
+                created_at=ch_conc.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=1.5,
+            )
+            req_b = _make_sample_request(
+                request_id="req_f01_conc_B",
+                prompt_nonce="bbbb2020",
+                binding=_make_sample_binding(plan_id="plan-conc-serial-B"),
+                created_at=ch_conc.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=1.5,
+            )
+            results_conc: dict[str, ApprovalDecision] = {}
+            ta = threading.Thread(
+                target=lambda: results_conc.setdefault("A", ch_conc.request_approval(req_a)),
+                daemon=True,
+            )
+            tb = threading.Thread(
+                target=lambda: results_conc.setdefault("B", ch_conc.request_approval(req_b)),
+                daemon=True,
+            )
+            ta.start()
+            self.assertTrue(ev_a.wait(timeout=1.0))
+            tb.start()
+            # Mientras A posee el canal, B aún no puede presentar prompt ni abrir otro lector.
+            time.sleep(0.03)
+            self.assertFalse(ev_b.is_set())
+            self.assertEqual(ch_conc.active_reader_count, 1)
+
+            q_conc.put("aprobar aaaa1010")
+            ta.join(timeout=1.0)
+            self.assertTrue(ev_b.wait(timeout=1.0))
+            q_conc.put("no")
+            tb.join(timeout=1.0)
+
+            self.assertTrue(results_conc["A"].approved)
+            self.assertFalse(results_conc["B"].approved)
+            self.assertEqual(results_conc["B"].status, ApprovalDecisionStatus.DENIED)
+
+            # --- D2: Contienda con timeout corto rechaza al segundo solicitante sin alterar la lectura activa ---
+            ev_hold = threading.Event()
+
+            def _signal_hold(text: str) -> None:
+                if "cccc3030" in text and ">" in text:
+                    ev_hold.set()
+
+            def _read_hold(prompt: str) -> str:
+                _signal_hold(prompt)
+                return q_conc.get()
+
+            ch_conc_hold = ConsoleApprovalChannel(
+                input_fn=_read_hold,
+                output_fn=_signal_hold,
+            )
+            req_hold = _make_sample_request(
+                request_id="req_f01_hold_C",
+                prompt_nonce="cccc3030",
+                binding=_make_sample_binding(plan_id="plan-hold-C"),
+                created_at=ch_conc_hold.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=1.5,
+            )
+            req_fast_to = _make_sample_request(
+                request_id="req_f01_fast_D",
+                prompt_nonce="dddd4040",
+                binding=_make_sample_binding(plan_id="plan-fast-D"),
+                created_at=ch_conc_hold.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=0.05,
+            )
+            hold_res: dict[str, ApprovalDecision] = {}
+            th = threading.Thread(
+                target=lambda: hold_res.setdefault("C", ch_conc_hold.request_approval(req_hold)),
+                daemon=True,
+            )
+            th.start()
+            self.assertTrue(ev_hold.wait(timeout=1.0))
+
+            dec_fast = ch_conc_hold.request_approval(req_fast_to)
+            self.assertFalse(dec_fast.approved)
+            self.assertEqual(dec_fast.status, ApprovalDecisionStatus.TIMEOUT)
+
+            q_conc.put("aprobar cccc3030")
+            th.join(timeout=1.0)
+            self.assertTrue(hold_res["C"].approved)
+            ch_conc_hold.close()
+        finally:
+            ch_conc.close()
+            q_conc.put("no")
+            q_conc.put("no")
+
+        # --- E: EOF, KeyboardInterrupt, excepción con secreto, cancelación activa y cierre del canal ---
+        fake_secret = "sk-ant-" + " LeakCheckToken987654".strip()
+        for idx, (exc_obj, expected_st) in enumerate(
+            (
+                (EOFError(), ApprovalDecisionStatus.CANCELLED),
+                (KeyboardInterrupt(), ApprovalDecisionStatus.CANCELLED),
+                (RuntimeError(f"Error stdin token={fake_secret}"), ApprovalDecisionStatus.CHANNEL_ERROR),
+            ),
+            start=1,
+        ):
+            ch_err = ConsoleApprovalChannel(
+                input_fn=lambda _p, e=exc_obj: (_ for _ in ()).throw(e),
+                output_fn=lambda _m: None,
+            )
+            dec_err = ch_err.request_approval(
+                _make_sample_request(
+                    request_id=f"req_f01_err_{idx:02d}",
+                    prompt_nonce=f"err00{idx:03d}",
+                    created_at=ch_err.coordinator.clock_fn(),
+                )
+            )
+            self.assertFalse(dec_err.approved)
+            self.assertEqual(dec_err.status, expected_st)
+            self.assertNotIn(fake_secret, dec_err.reason)
+            ch_err.close()
+
+        # Cancelación y cierre durante lectura bloqueada en Queue real.
+        q_mid: queue.Queue[str] = queue.Queue()
+        ev_cancel_prompt = threading.Event()
+        ev_close_prompt = threading.Event()
+
+        def _signal_mid(text: str) -> None:
+            if "canc1111" in text and ">" in text:
+                ev_cancel_prompt.set()
+            if "clos2222" in text and ">" in text:
+                ev_close_prompt.set()
+
+        def _read_mid(prompt: str) -> str:
+            _signal_mid(prompt)
+            return q_mid.get()
+
+        ch_mid = ConsoleApprovalChannel(
+            input_fn=_read_mid,
+            output_fn=_signal_mid,
+        )
+        try:
+            req_canc = _make_sample_request(
+                request_id="req_f01_mid_cancel",
+                prompt_nonce="canc1111",
+                created_at=ch_mid.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=2.0,
+            )
+            mid_box: dict[str, ApprovalDecision] = {}
+            tc = threading.Thread(
+                target=lambda: mid_box.setdefault("canc", ch_mid.request_approval(req_canc)),
+                daemon=True,
+            )
+            tc.start()
+            self.assertTrue(ev_cancel_prompt.wait(timeout=1.0))
+            self.assertTrue(ch_mid.cancel_pending_request(req_canc.request_id))
+            tc.join(timeout=1.0)
+            self.assertFalse(tc.is_alive())
+            self.assertFalse(mid_box["canc"].approved)
+            self.assertEqual(mid_box["canc"].status, ApprovalDecisionStatus.CANCELLED)
+            self.assertTrue(ch_mid.requires_nonce_confirmation)
+
+            req_clos = _make_sample_request(
+                request_id="req_f01_mid_close",
+                prompt_nonce="clos2222",
+                created_at=ch_mid.coordinator.clock_fn(),
+                ttl_seconds=30.0,
+                prompt_timeout_seconds=2.0,
+            )
+            tcl = threading.Thread(
+                target=lambda: mid_box.setdefault("clos", ch_mid.request_approval(req_clos)),
+                daemon=True,
+            )
+            tcl.start()
+            self.assertTrue(ev_close_prompt.wait(timeout=1.0))
+            ch_mid.close()
+            tcl.join(timeout=1.0)
+            self.assertFalse(tcl.is_alive())
+            self.assertFalse(mid_box["clos"].approved)
+            self.assertEqual(mid_box["clos"].status, ApprovalDecisionStatus.CHANNEL_UNAVAILABLE)
+            self.assertTrue(ch_mid.is_closed)
+            self.assertFalse(ch_mid.is_interactive)
+
+            # Una vez cerrado, rechaza nuevas solicitudes inmediatamente hasta recrear un canal nuevo.
+            dec_after_close = ch_mid.request_approval(
+                _make_sample_request(
+                    request_id="req_f01_after_close",
+                    prompt_nonce="clos3333",
+                    created_at=ch_mid.coordinator.clock_fn(),
+                )
+            )
+            self.assertFalse(dec_after_close.approved)
+            self.assertEqual(dec_after_close.status, ApprovalDecisionStatus.CHANNEL_UNAVAILABLE)
+        finally:
+            ch_mid.close()
+            q_mid.put("no")
+
+        # --- F: Recuperación segura del canal después de timeout y recreación limpia ---
+        q_rec: queue.Queue[str] = queue.Queue()
+        ev_rec = threading.Event()
+        ch_rec = ConsoleApprovalChannel(
+            input_fn=lambda _p: q_rec.get(),
+            output_fn=lambda line: ev_rec.set() if ("recov222" in line and ">" in line) else None,
+        )
+        try:
+            dec_to = ch_rec.request_approval(
+                _make_sample_request(
+                    request_id="req_f01_rec_01",
+                    prompt_nonce="recov111",
+                    created_at=ch_rec.coordinator.clock_fn(),
+                    prompt_timeout_seconds=0.04,
+                )
+            )
+            self.assertEqual(dec_to.status, ApprovalDecisionStatus.TIMEOUT)
+
+            rec_box: dict[str, ApprovalDecision] = {}
+            tr = threading.Thread(
+                target=lambda: rec_box.setdefault(
+                    "ok",
+                    ch_rec.request_approval(
+                        _make_sample_request(
+                            request_id="req_f01_rec_02",
+                            prompt_nonce="recov222",
+                            binding=_make_sample_binding(plan_id="plan-recov-2"),
+                            created_at=ch_rec.coordinator.clock_fn(),
+                            prompt_timeout_seconds=1.5,
+                        )
+                    ),
+                ),
+                daemon=True,
+            )
+            tr.start()
+            self.assertTrue(ev_rec.wait(timeout=1.0))
+            q_rec.put("aprobar recov222")
+            tr.join(timeout=1.0)
+            self.assertTrue(rec_box["ok"].approved)
+            self.assertFalse(ch_rec.has_pending_read)
+            self.assertTrue(ch_rec.requires_nonce_confirmation)
+            self.assertEqual(ch_rec.active_reader_count, 1)
+        finally:
+            ch_rec.close()
+            q_rec.put("no")
+
+    def test_26_i01_clone_preserves_timeout_and_f01_state(self) -> None:
+        """I01 (§6): GoalConsoleHandler y ConsoleApprovalChannel.clone() preservan default_timeout_seconds y estado F01."""
+        from src.brain.goal_console import GoalConsoleHandler
+
+        sm, _fe, orch = self._build_isolated_skill_manager_and_orchestrator()
+        q_i01: queue.Queue[str] = queue.Queue()
+        out_a: list[str] = []
+        out_b: list[str] = []
+
+        in_fn = lambda _p: q_i01.get()
+        base_ch = ConsoleApprovalChannel(
+            input_fn=in_fn,
+            output_fn=out_a.append,
+            default_timeout_seconds=0.06,
+        )
+        ge = GoalEngine(
+            skill_manager=sm,
+            chain_orchestrator=orch,
+            goal_store=EphemeralGoalStore(),
+            approval_channel=base_ch,
+            use_ai=False,
+        )
+        handler = GoalConsoleHandler(
+            goal_engine=ge,
+            skill_manager=sm,
+            approval_channel=base_ch,
+            input_fn=in_fn,
+            output_fn=out_a.append,
+        )
+
+        try:
+            # Mismos callbacks -> reutiliza exactamente la misma instancia.
+            same_resolved = handler._resolve_active_approval_channel(
+                active_in=in_fn,
+                active_out=out_a.append,
+            )
+            self.assertIs(same_resolved, base_ch)
+
+            # Cambiar output_fn clona conservando default_timeout_seconds=0.06 y el mismo motor de flujo F01.
+            cloned_same_in = handler._resolve_active_approval_channel(
+                active_in=in_fn,
+                active_out=out_b.append,
+            )
+            self.assertIsInstance(cloned_same_in, ConsoleApprovalChannel)
+            self.assertIsNot(cloned_same_in, base_ch)
+            self.assertEqual(cloned_same_in.default_timeout_seconds, 0.06)
+            self.assertIs(cloned_same_in.coordinator, base_ch.coordinator)
+
+            # Verificamos que el timeout configurado (0.06s) aplica efectivamente sobre el clon (no cae a 300s).
+            t0 = time.monotonic()
+            dec_cloned_to = cloned_same_in.request_approval(
+                _make_sample_request(
+                    request_id="req_i01_timeout_01",
+                    prompt_nonce="i01aa111",
+                    created_at=cloned_same_in.coordinator.clock_fn(),
+                    ttl_seconds=300.0,
+                )
+            )
+            elapsed = time.monotonic() - t0
+            self.assertFalse(dec_cloned_to.approved)
+            self.assertEqual(dec_cloned_to.status, ApprovalDecisionStatus.TIMEOUT)
+            self.assertLess(elapsed, 0.8)
+            self.assertEqual(base_ch.active_reader_count, 1)
+            self.assertTrue(base_ch.requires_nonce_confirmation)
+            self.assertTrue(cloned_same_in.requires_nonce_confirmation)
+
+            # Incluso si se clona cambiando también input_fn tras un timeout, preserva timeout y modo nonce estricto.
+            cloned_diff_in = handler._resolve_active_approval_channel(
+                active_in=lambda _p: "sí",
+                active_out=out_b.append,
+            )
+            self.assertEqual(cloned_diff_in.default_timeout_seconds, 0.06)
+            self.assertTrue(cloned_diff_in.requires_nonce_confirmation)
+            dec_bare_after_clone = cloned_diff_in.request_approval(
+                _make_sample_request(
+                    request_id="req_i01_after_clone_02",
+                    prompt_nonce="i01bb222",
+                    created_at=cloned_diff_in.coordinator.clock_fn(),
+                )
+            )
+            self.assertFalse(dec_bare_after_clone.approved)
+            self.assertEqual(dec_bare_after_clone.status, ApprovalDecisionStatus.DENIED)
+            cloned_diff_in.close()
+        finally:
+            base_ch.close()
+            q_i01.put("no")
+
+    def test_27_f03_persisted_approved_plan_requires_reconfirmation_after_restart(self) -> None:
+        """F03 (§7): Aprobaciones N6 sensibles son efímeras por proceso; tras reiniciar exigen nueva confirmación."""
+        self.assertTrue(PROCESS_APPROVAL_SESSION_ID.startswith("proc_"))
+        self.assertEqual(get_process_approval_session_id(), PROCESS_APPROVAL_SESSION_ID)
+
+        sm, _fe, orch = self._build_isolated_skill_manager_and_orchestrator()
+        store_dir_a = self.repo_isolated_root / "goals_f03_multisession"
+        store_a = GoalStore(store_dir=store_dir_a)
+
+        # --- Parte A: Plan multitarea con Tarea 1 COMPLETED y Tarea 2 APPROVED pendiente al reiniciar sesión ---
+        ge_s1 = GoalEngine(
+            skill_manager=sm,
+            chain_orchestrator=orch,
+            goal_store=store_a,
+            approval_channel=ConsoleApprovalChannel(
+                input_fn=lambda _p: "sí",
+                output_fn=lambda _m: None,
+            ),
+            approval_session_id="proc_session_alpha_001",
+            use_ai=False,
+        )
+        t1_out = self.export_dir / "f03_t1_done.md"
+        t2_out = self.export_dir / "f03_t2_pending.md"
+        plan_multi = GoalPlan(
+            plan_id="plan-f03-multi",
+            goal=Goal(
+                goal_id="goal-f03-multi",
+                raw_input="Exportar dos partes del informe",
+                interpreted_summary="Exportar dos archivos",
+                context=GoalContext(),
+                status=GoalStatus.PLANNED,
+            ),
+            tasks=[
+                GoalTask(
+                    task_id="t1_done",
+                    title="Exportar parte 1",
+                    description="Primera exportación",
+                    skill_name="document_export",
+                    skill_params={
+                        "title": "Parte 1",
+                        "content": "Completada en sesión 1",
+                        "output_path": str(t1_out),
+                    },
+                    risk_category=TaskRiskCategory.SENSITIVE_OPERATION,
+                    requires_approval=True,
+                ),
+                GoalTask(
+                    task_id="t2_pending",
+                    title="Exportar parte 2",
+                    description="Segunda exportación",
+                    skill_name="document_export",
+                    skill_params={
+                        "title": "Parte 2",
+                        "content": "No debe ejecutarse sin reconfirmar en sesión 2",
+                        "output_path": str(t2_out),
+                    },
+                    risk_category=TaskRiskCategory.SENSITIVE_OPERATION,
+                    requires_approval=True,
+                    depends_on=["t1_done"],
+                ),
+            ],
+        )
+        # En sesión 1 se aprueban las tareas, se ejecuta solo t1_done y el plan se pausa y persiste con t2 APPROVED.
+        self.assertTrue(ge_s1.supervisor.authorize_sensitive_tasks(plan_multi))
+        self.assertEqual(plan_multi.approval_session_id, "proc_session_alpha_001")
+        ge_s1.supervisor.execute_single_task(plan_multi, plan_multi.tasks[0])
+        self.assertEqual(plan_multi.tasks[0].status, TaskStatus.COMPLETED)
+        self.assertTrue(t1_out.exists())
+        self.assertEqual(plan_multi.tasks[1].status, TaskStatus.APPROVED)
+        plan_multi.status = GoalStatus.PAUSED
+        store_a.save_plan(plan_multi, set_active=True)
+
+        # Sesión 2 (nuevo proceso/sesión): ni execute_single_task ni resume_plan pueden ejecutar t2 sin reconfirmar.
+        reloaded_multi = store_a.load_plan("plan-f03-multi")
+        ge_s2_deny = GoalEngine(
+            skill_manager=sm,
+            chain_orchestrator=orch,
+            goal_store=store_a,
+            approval_channel=ConsoleApprovalChannel(
+                input_fn=lambda _p: "no",
+                output_fn=lambda _m: None,
+            ),
+            approval_session_id="proc_session_beta_002",
+            use_ai=False,
+        )
+        with self.assertRaises(GoalAuthorizationError):
+            ge_s2_deny.supervisor.execute_single_task(reloaded_multi, reloaded_multi.tasks[1])
+        self.assertFalse(t2_out.exists())
+
+        res_s2_deny = ge_s2_deny.resume_plan(execute=True, enable_replan=False)
+        self.assertTrue(res_s2_deny.stopped_for_approval)
+        self.assertEqual(res_s2_deny.final_status, GoalStatus.AWAITING_APPROVAL)
+        self.assertFalse(t2_out.exists())
+        after_deny_plan = store_a.load_plan("plan-f03-multi")
+        self.assertTrue(after_deny_plan.verify_integrity())
+        self.assertEqual(after_deny_plan.tasks[0].status, TaskStatus.COMPLETED)
+        self.assertEqual(after_deny_plan.tasks[1].status, TaskStatus.REQUIRES_APPROVAL)
+        self.assertFalse(after_deny_plan.tasks[1].approval_granted)
+
+        # Al confirmar explícitamente en la nueva sesión 2, se revincula y completa t2_pending.
+        prompts_s2: list[str] = []
+        ge_s2_ok = GoalEngine(
+            skill_manager=sm,
+            chain_orchestrator=orch,
+            goal_store=store_a,
+            approval_channel=ConsoleApprovalChannel(
+                input_fn=lambda p: (prompts_s2.append(p) or "sí"),
+                output_fn=lambda _m: None,
+            ),
+            approval_session_id="proc_session_beta_002",
+            use_ai=False,
+        )
+        res_s2_ok = ge_s2_ok.resume_plan(execute=True, enable_replan=False)
+        self.assertEqual(res_s2_ok.final_status, GoalStatus.COMPLETED)
+        self.assertEqual(len(prompts_s2), 1)
+        self.assertTrue(t2_out.exists())
+
+        # --- Parte B: Dos subprocesos Python reales independientes compartiendo GoalStore aislado ---
+        sub_store_dir = self.repo_isolated_root / "goals_f03_subproc"
+        sub_export_dir = self.ext_root / "exports_subproc"
+        sub_export_dir.mkdir(parents=True, exist_ok=True)
+        sub_target = sub_export_dir / "cross_process.md"
+
+        sub_env = dict(os.environ)
+        sub_env.pop("JARVIS_ENV", None)
+        sub_env.pop("JARVIS_TEST_TEMP_ROOT", None)
+
+        script_proc_1 = (
+            "import logging\n"
+            "from pathlib import Path\n"
+            "logging.getLogger('JARVIS').handlers = [logging.NullHandler()]\n"
+            "from skills.document_export_skill import DocumentExportSkill\n"
+            "from skills.file_editor_skill import AuditLogger, BackupManager, FileEditorSkill\n"
+            "from skills.system_skills import TimeSkill\n"
+            "from src.brain.goal_engine import GoalEngine\n"
+            "from src.brain.goal_models import Goal, GoalContext, GoalPlan, GoalStatus, GoalTask, TaskRiskCategory, TaskStatus\n"
+            "from src.brain.goal_persistence import GoalStore\n"
+            "from src.runtime import ConsoleApprovalChannel\n"
+            "from src.tools.skill_manager import SkillManager\n"
+            f"ext = Path(r'{self.ext_root}')\n"
+            f"store_dir = Path(r'{sub_store_dir}')\n"
+            f"exp_dir = Path(r'{sub_export_dir}')\n"
+            f"target = Path(r'{sub_target}')\n"
+            "aud = AuditLogger(log_file=ext / 'sub1_audit.jsonl')\n"
+            "fe = FileEditorSkill(authorized_roots=[ext], backup_dir=ext / 'backups', audit_logger=aud, backup_manager=BackupManager(audit_logger=aud))\n"
+            "sm = SkillManager(core_skill_overrides={'file_editor': fe, 'document_export': DocumentExportSkill(allowed_roots=[exp_dir]), 'system_time': TimeSkill()})\n"
+            "store = GoalStore(store_dir=store_dir)\n"
+            "ch = ConsoleApprovalChannel(input_fn=lambda _p: 'aprobar', output_fn=lambda _m: None)\n"
+            "ge = GoalEngine(skill_manager=sm, goal_store=store, approval_channel=ch, use_ai=False)\n"
+            "plan = GoalPlan(\n"
+            "    plan_id='plan-subproc-f03',\n"
+            "    goal=Goal(goal_id='g-sub-f03', raw_input='Exportar', interpreted_summary='Exportar', context=GoalContext(), status=GoalStatus.PLANNED),\n"
+            "    tasks=[GoalTask(task_id='t_sub_exp', title='Exportar', description='Exportar', skill_name='document_export', skill_params={'title': 'Sub', 'content': 'Cross process', 'output_path': str(target)}, risk_category=TaskRiskCategory.SENSITIVE_OPERATION, requires_approval=True)],\n"
+            ")\n"
+            "assert ge.supervisor.authorize_sensitive_tasks(plan) == ['t_sub_exp']\n"
+            "assert plan.tasks[0].status == TaskStatus.APPROVED\n"
+            "plan.status = GoalStatus.PAUSED\n"
+            "store.save_plan(plan, set_active=True)\n"
+        )
+        p1 = subprocess.run(
+            [sys.executable, "-B", "-c", script_proc_1],
+            cwd=str(settings.BASE_DIR),
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(p1.returncode, 0, msg=p1.stderr or p1.stdout)
+        self.assertFalse(sub_target.exists())
+
+        script_proc_2 = (
+            "import logging\n"
+            "from pathlib import Path\n"
+            "logging.getLogger('JARVIS').handlers = [logging.NullHandler()]\n"
+            "from skills.document_export_skill import DocumentExportSkill\n"
+            "from skills.file_editor_skill import AuditLogger, BackupManager, FileEditorSkill\n"
+            "from skills.system_skills import TimeSkill\n"
+            "from src.brain.goal_engine import GoalEngine\n"
+            "from src.brain.goal_models import GoalStatus\n"
+            "from src.brain.goal_persistence import GoalStore\n"
+            "from src.runtime import ConsoleApprovalChannel, UnavailableApprovalChannel\n"
+            "from src.tools.skill_manager import SkillManager\n"
+            f"ext = Path(r'{self.ext_root}')\n"
+            f"store_dir = Path(r'{sub_store_dir}')\n"
+            f"exp_dir = Path(r'{sub_export_dir}')\n"
+            f"target = Path(r'{sub_target}')\n"
+            "aud = AuditLogger(log_file=ext / 'sub2_audit.jsonl')\n"
+            "fe = FileEditorSkill(authorized_roots=[ext], backup_dir=ext / 'backups', audit_logger=aud, backup_manager=BackupManager(audit_logger=aud))\n"
+            "sm = SkillManager(core_skill_overrides={'file_editor': fe, 'document_export': DocumentExportSkill(allowed_roots=[exp_dir]), 'system_time': TimeSkill()})\n"
+            "store = GoalStore(store_dir=store_dir)\n"
+            "ge_no_ch = GoalEngine(skill_manager=sm, goal_store=store, approval_channel=UnavailableApprovalChannel(), use_ai=False)\n"
+            "res_blocked = ge_no_ch.resume_plan(execute=True, enable_replan=False)\n"
+            "assert res_blocked.stopped_for_approval is True, res_blocked\n"
+            "assert res_blocked.final_status == GoalStatus.AWAITING_APPROVAL, res_blocked\n"
+            "assert not target.exists()\n"
+            "prompts = []\n"
+            "ch_yes = ConsoleApprovalChannel(input_fn=lambda p: (prompts.append(p) or 'aprobar'), output_fn=lambda _m: None)\n"
+            "ge_yes = GoalEngine(skill_manager=sm, goal_store=store, approval_channel=ch_yes, use_ai=False)\n"
+            "res_ok = ge_yes.resume_plan(execute=True, enable_replan=False)\n"
+            "assert res_ok.final_status == GoalStatus.COMPLETED, res_ok\n"
+            "assert len(prompts) == 1\n"
+            "assert target.exists()\n"
+        )
+        p2 = subprocess.run(
+            [sys.executable, "-B", "-c", script_proc_2],
+            cwd=str(settings.BASE_DIR),
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(p2.returncode, 0, msg=p2.stderr or p2.stdout)
+        self.assertTrue(sub_target.exists())
+
+    def test_28_f02_faithful_previews_metadata_operation_type_and_redaction(self) -> None:
+        """F02 (§8): Previews fieles de metadata (target_app, file_path), operation_type real y redacción."""
+        clock = _FakeClock(30000.0)
+        ch = ConsoleApprovalChannel(
+            input_fn=lambda _p: "no",
+            output_fn=lambda _m: None,
+            clock_fn=clock,
+        )
+        fake_url_secret = "SyntheticMetaTok777"
+        fake_val_secret = "sk-proj-" + "SyntheticOperationSecret1234567890"
+
+        # 1) N6 preview incluye target_app y file_path desde metadata aunque no figuren en skill_params.
+        goal_n6 = Goal(
+            goal_id="goal-f02-preview",
+            raw_input="Ajustar sombras",
+            interpreted_summary="Ajustar configuración INI",
+            context=GoalContext(target_app="ContextFallbackApp"),
+            status=GoalStatus.PLANNED,
+        )
+        task_n6 = GoalTask(
+            task_id="t_f02_meta",
+            title="Editar sombras",
+            description="Actualiza clave INI",
+            skill_name="file_editor",
+            skill_params={"action": "update_key"},
+            risk_category=TaskRiskCategory.SENSITIVE_OPERATION,
+            requires_approval=True,
+            metadata={
+                "modifies_files": True,
+                "target_app": "MetadataRealApp",
+                "file_path": f"E:/Games/MetadataRealApp/Game.ini?{'tok' + 'en'}={fake_url_secret}",
+            },
+        )
+        plan_n6 = GoalPlan(plan_id="plan-f02-n6", goal=goal_n6, tasks=[task_n6])
+        req_n6 = ApprovalRequest.for_n6_tasks(plan_n6, [task_n6], clock_fn=clock)
+        self.assertEqual(len(req_n6.items), 1)
+        item_n6 = req_n6.items[0]
+        self.assertEqual(item_n6.operation_name, "file_editor")
+        self.assertIn("update_key", item_n6.redacted_params)
+        self.assertIn("app=MetadataRealApp", item_n6.scope_detail)
+        self.assertIn("ruta=E:/Games/MetadataRealApp/Game.ini", item_n6.scope_detail)
+        self.assertNotIn(fake_url_secret, item_n6.scope_detail)
+        self.assertIn("[REDACTED]", item_n6.scope_detail)
+
+        rendered_n6 = "\n".join(ch.format_request_lines(req_n6))
+        self.assertIn("app=MetadataRealApp", rendered_n6)
+        self.assertIn("ruta=E:/Games/MetadataRealApp/Game.ini", rendered_n6)
+        self.assertNotIn(fake_url_secret, rendered_n6)
+
+        # Consistencia con fingerprint: cambiar target_app en GoalContext/metadata invalida el fingerprint.
+        goal_alt = Goal(
+            goal_id="goal-f02-preview",
+            raw_input="Ajustar sombras",
+            interpreted_summary="Ajustar configuración INI",
+            context=GoalContext(target_app="OtherContextApp"),
+            status=GoalStatus.PLANNED,
+        )
+        plan_alt = GoalPlan(plan_id="plan-f02-n6", goal=goal_alt, tasks=[task_n6])
+        bind_orig = ApprovalRequest.build_n6_binding(plan_n6, [task_n6])
+        bind_alt = ApprovalRequest.build_n6_binding(plan_alt, [task_n6])
+        self.assertNotEqual(bind_orig.parameters_fingerprint, bind_alt.parameters_fingerprint)
+
+        # 2) N5 preview muestra el operation_type real (ej. file_editor:update_key) en vez de file_editor:modify fijo.
+        op_update = ChangeOperation(
+            id="op_upd_01",
+            file_path=str(self.workspace_dir / "App.ini"),
+            format="ini",
+            operation_type="update_key",
+            section="ScalabilityGroups",
+            key="sg.ShadowQuality",
+            expected_current_value="3",
+            proposed_value=f"1 ; {fake_val_secret}",
+            justification="Actualizar clave de sombras",
+            risk_level="LOW",
+            evidence="VERIFIED",
+            verification_method="ini_key_match",
+        )
+        op_modify = ChangeOperation(
+            id="op_mod_02",
+            file_path=str(self.workspace_dir / "App.ini"),
+            format="ini",
+            operation_type="modify",
+            section="ScalabilityGroups",
+            key="sg.EffectsQuality",
+            expected_current_value="3",
+            proposed_value="2",
+            justification="Modificar calidad de efectos",
+            risk_level="LOW",
+            evidence="VERIFIED",
+            verification_method="ini_key_match",
+        )
+        cplan = ChangePlan(
+            plan_id="cplan-f02-n5",
+            execution_id="exec-f02-n5",
+            user_goal="Optimización INI",
+            application_name="AppGame",
+            application_version="1.0",
+            hardware_context={"gpu": "GTX 1660"},
+            operations=[op_update, op_modify],
+            provider="deterministic_local",
+        )
+        req_n5 = ApprovalRequest.for_n5_change_plan(
+            cplan,
+            approval_hash=cplan.approval_hash(),
+            selected_operation_ids=["op_upd_01", "op_mod_02"],
+            clock_fn=clock,
+        )
+        self.assertEqual(req_n5.items[0].operation_name, "file_editor:update_key")
+        self.assertEqual(req_n5.items[1].operation_name, "file_editor:modify")
+        rendered_n5 = "\n".join(ch.format_request_lines(req_n5))
+        self.assertIn("op=file_editor:update_key", rendered_n5)
+        self.assertIn("op=file_editor:modify", rendered_n5)
+        self.assertNotIn(fake_val_secret, rendered_n5)
+        self.assertIn("[REDACTED]", rendered_n5)
+        ch.close()
+
+    def test_29_f05_explicit_constructor_and_protected_files_isolation(self) -> None:
+        """F05 (§5): Todos los constructores de persistencia usan rutas temporales explícitas sin tocar datos reales."""
+        sm, fe, orch = self._build_isolated_skill_manager_and_orchestrator()
+        base_data_dir = (Path(settings.BASE_DIR) / "data").resolve()
+        real_log_path = (Path(settings.BASE_DIR) / "jarvis_system.log").resolve()
+
+        # 1) AuditLogger y BackupManager apuntan exclusivamente a self.ext_root.
+        fe_audit_path = Path(fe.audit_logger.log_file).resolve()
+        bm_audit_path = Path(fe.backup_manager.audit_logger.log_file).resolve()
+        self.assertEqual(fe_audit_path, self.audit_file.resolve())
+        self.assertEqual(bm_audit_path, self.audit_file.resolve())
+        with self.assertRaises(ValueError):
+            fe_audit_path.relative_to(base_data_dir)
+        with self.assertRaises(ValueError):
+            bm_audit_path.relative_to(base_data_dir)
+
+        # 2) TransactionManager apunta a self.journal_dir dentro de self.ext_root.
+        tx_dir = Path(orch.transaction_manager.journal.journal_dir).resolve()
+        self.assertEqual(tx_dir, self.journal_dir.resolve())
+
+        # 3) ConversationMemory y GoalStore aislados funcionan incluso si JARVIS_ENV no está definida.
+        sample_file = self.workspace_dir / "f05_sample.ini"
+        sample_file.write_text("[General]\nMode=1\n", encoding="utf-8")
+        bak_path = fe.create_backup(sample_file)
+        self.assertTrue(Path(bak_path).exists())
+        self.assertTrue(self.audit_file.exists())
+
+        conv_mem = self._make_isolated_conversation_memory("f05_probe_conv.json")
+        conv_mem.add_message("user", "hola")
+        conv_mem.add_message("assistant", "respuesta aislada")
+        self.assertTrue(Path(conv_mem.storage_file).resolve().exists())
+        with self.assertRaises(ValueError):
+            Path(conv_mem.storage_file).resolve().relative_to(base_data_dir)
+
+        g_store = GoalStore(store_dir=self.repo_isolated_root / "goals_f05_probe")
+        probe_plan = GoalPlan(
+            plan_id="plan-f05-probe",
+            goal=Goal(
+                goal_id="g-f05-probe",
+                raw_input="Consultar hora",
+                interpreted_summary="Consultar hora",
+                context=GoalContext(),
+                status=GoalStatus.PLANNED,
+            ),
+            tasks=[
+                GoalTask(
+                    task_id="t_time_probe",
+                    title="Hora",
+                    description="Hora del sistema",
+                    skill_name="system_time",
+                    skill_params={},
+                    risk_category=TaskRiskCategory.LOW_RISK_EXECUTION,
+                    requires_approval=False,
+                )
+            ],
+        )
+        g_store.save_plan(probe_plan, set_active=True)
+
+        # 4) Logger JARVIS escribe solo en el log temporal aislado durante el test.
+        for h in logging.getLogger("JARVIS").handlers:
+            if isinstance(h, logging.FileHandler):
+                self.assertNotEqual(Path(h.baseFilename).resolve(), real_log_path)
+        logging.getLogger("JARVIS").info("F05 isolation log probe")
+
+        # 5) Snapshot de todos los archivos reales protegidos idéntico bit a bit.
+        self.assertEqual(_snapshot_protected_paths(), self._test_baseline_snapshot)
 
 
 if __name__ == "__main__":

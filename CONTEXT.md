@@ -1966,3 +1966,66 @@ Se eliminaron las escrituras `BEGIN IMMEDIATE` repetitivas mediante pre-chequeo 
 - **Deuda técnica pendiente (no bloqueante, preservada fuera de alcance):**
   - Confirmación multimodal autenticada por voz (diferida hasta definir garantías anti-ruido/anti-replay conforme al roadmap) y validación física manual del pipeline completo de micrófono/wake word/STT en hardware real.
   - Observaciones previas no bloqueantes: `F03` (`LOW`, sobre-restricción conservadora de `requires_approval_by_default` en lecturas de herramientas híbridas N6), `F04` (`INFO`, nota documental de alcance de `is_mutable_skill_call()`), llamada tolerante `sys_skill.execute(metric="todo")` en `src/brain/chain_orchestrator.py:1894` y stubs históricos sin importadores (`src/agent.py`, `src/tools/system_tools.py`).
+
+---
+
+## Remediación Quirúrgica de Seguridad N9.1 / Tarea 3 — Auditoría Argon (`F01`, `F05`, `I01`, `F03`, `F02`) (2026-12-14)
+
+Remediación focalizada sobre el commit base auditado `7b4bae8a5e3ebf7caf92cbbb497564ee2096a891`, cerrando los hallazgos de la auditoría independiente de Antigravity Argon sin reabrir N5–N8 ni avanzar a `JarvisRuntime` (Tarea 4).
+
+### 1. Diagnóstico y Preservación de Datos Afectados (Prioridad Cero)
+
+- Antes de ejecutar cambios o pruebas se crearon copias externas verificadas fuera del repositorio y de los directorios runtime activos:
+  - `data/memory_store.json`: `769` bytes, SHA-256 `E341C729855A2C7C4D678DE8E66F9A2E2E78A909D21993BA467EF82C67B88153`. No se halló en el disco ni en el historial Git una copia verificable del estado previo de `1.218` bytes (`83640EAADFF5E33FEB9126F6EEBB9F7960F924F01BB3A1968468014223341222`); conforme a la política de no inventar ni restaurar datos sin respaldo verificable y autorización explícita, se preservó intacto su estado actual de `769` bytes.
+  - `data/file_editor_audit.jsonl`: `285.678` bytes, SHA-256 `0E56D12F8CD42CCD563C5046BD0B26700B935F63C2D7672A05D0202AB661D28B`. La inspección de solo lectura demostró que los primeros `283.090` bytes coinciden bit a bit con el SHA-256 histórico original `A556ADF1E3446DC23EBDD544E873B9623803D772FC273595B59DAC27BADDA139` (0 bytes históricos perdidos; solo 4 entradas sintéticas `backup_created` añadidas al final). Conforme a la prohibición de truncar datos reales sin autorización explícita del usuario, el archivo se preservó intacto en `285.678` bytes.
+
+### 2. Cambios Arquitectónicos y de Seguridad Implementados
+
+- **F01 (`MEDIUM` — Propietario único de lectura y correlación post-timeout en `src/runtime/approval.py`):**
+  - Se reemplazó la creación de un hilo daemon nuevo por solicitud en `ConsoleApprovalChannel._collect_human_response()` por `_ConsoleStreamEngine` + `_ConsoleReadWaiter`:
+    - **Exclusividad de lector (`0` o `1`):** existe como máximo un único hilo lector persistente por flujo `input_fn`, serializado por `_request_lock`. Cuatro o más timeouts consecutivos sobre un flujo bloqueado nunca acumulan hilos lectores adicionales (`active_reader_count == 1`).
+    - **Ausencia de robo de respuestas:** al ocurrir timeout, cancelación activa o `close()`, el ticket `_active_waiter` de la solicitud vencida se desacopla inmediatamente (`_active_waiter = None`). La siguiente solicitud reutiliza el único lector pendiente registrando su propio waiter antes de emitir el nuevo prompt, por lo que la solicitud expirada jamás consume la respuesta destinada a la solicitud nueva.
+    - **Correlación estricta post-timeout y cambio acotado de UX (`normalize_console_response(..., require_nonce=...)`):** mientras no haya ocurrido ningún timeout o aborto a mitad de lectura, la consola mantiene la UX habitual (`sí`, `s`, `aprobar`, `confirmar` o `aprobar <código>`). En cuanto ocurre un timeout o cancelación con lectura física pendiente (`requires_nonce_confirmation == True`), el flujo exige obligatoriamente confirmación explícita vinculada con código único (`aprobar <prompt_nonce>` o `confirmar <prompt_nonce>`): cualquier respuesta afirmativa simple tardía (`sí`, `s`, `aprobar`) o un `prompt_nonce` expirado/cancelado/ya utilizado falla cerrado (`DENIED`, `ambiguous_input=True`).
+    - **Semántica determinista de cancelación, cierre y recuperación:** `ConsoleApprovalChannel.close()` despierta de inmediato cualquier espera activa devolviendo `CHANNEL_UNAVAILABLE` y bloquea nuevas solicitudes hasta recrear un canal controlado; tras un timeout sin cierre, el canal se recupera de forma segura aceptando únicamente respuestas explícitas correlacionadas por `prompt_nonce` vigente (o rechazos/cancelaciones explícitos).
+- **F05 (`LOW` — Aislamiento por construcción en `tests/test_approval_channel_n9_1.py`):**
+  - `_build_isolated_skill_manager_and_orchestrator()` inyecta explícitamente `AuditLogger(log_file=self.audit_file)` tanto en `FileEditorSkill` como en `BackupManager(audit_logger=isolated_audit)`, además de `TransactionManager(fe, journal_dir=self.journal_dir)`.
+  - Todas las instancias de `ConversationMemory` reciben `storage_file` temporal explícito (`_make_isolated_conversation_memory`), `test_20` dejó de depender de `patch.dict(os.environ, {"JARVIS_ENV": "test"})`, `test_21` sobreescribe también `file_editor` con auditoría aislada, y `setUp`/`tearDown` redirigen cualquier `logging.FileHandler` de `JARVIS` fuera de `<repo>/jarvis_system.log`.
+  - Se incorporó verificación automática `_snapshot_protected_paths()` en `setUp`/`tearDown` y `setUpClass`/`tearDownClass` que falla de inmediato ante cualquier alteración de `.env`, `data/`, `jarvis_system.log` o `prompts_history.txt`.
+- **I01 (Preservación de configuración y estado F01 al clonar canal en `src/brain/goal_console.py` y `src/runtime/approval.py`):**
+  - Se agregó `ConsoleApprovalChannel.clone()` y comparación `_same_callable()` (compatible con métodos enlazados `obj.method`), actualizando `GoalConsoleHandler._resolve_active_approval_channel()` para preservar `default_timeout_seconds`, `coordinator`, códigos `prompt_nonce` retirados, `requires_nonce_confirmation` y el `_ConsoleStreamEngine` compartido cuando `input_fn` es el mismo flujo.
+- **F03 (Aprobaciones sensibles N6 efímeras respecto del proceso en `src/runtime/approval.py`, `src/brain/goal_models.py`, `src/brain/goal_supervisor.py` y `src/brain/goal_engine.py`):**
+  - Se introdujo `PROCESS_APPROVAL_SESSION_ID` (`get_process_approval_session_id()`) generado efímeramente por arranque de proceso Python y el metadato `GoalPlan.approval_session_id` (excluido del hash estructural del plan igual que `approval_bound_hash`).
+  - Al reanudar (`GoalEngine.resume_plan`) o ejecutar (`ExecutionSupervisor.execute_plan` / `_enforce_task_approval_binding`), cualquier tarea sensible no terminal cuya `approval_session_id` esté ausente o pertenezca a un proceso/sesión anterior revoca su estado `APPROVED` de regreso a `REQUIRES_APPROVAL` y exige nueva confirmación humana explícita, conservando intactas las tareas ya `COMPLETED` y `plan.verify_integrity() == True`, sin debilitar la doble compuerta N5.
+- **F02 (Vistas previas fieles con redacción de secretos en `src/runtime/approval.py`):**
+  - `ApprovalRequest.for_n6_tasks()` expone `app=...` y `ruta=...` resolviendo `task.metadata["target_app"]`, `task.metadata["file_path"]`, `skill_params` y `goal.context.target_app` (incorporando `goal_target_app` al fingerprint de parámetros N6), siempre sanitizados con `redact_secrets`.
+  - `ApprovalRequest.for_n5_change_plan()` muestra el `operation_type` real (`file_editor:<operation_type>`, p. ej. `file_editor:update_key`) en lugar de `file_editor:modify` fijo, e incorpora `operation_type` al fingerprint de operaciones seleccionadas N5.
+  - Las observaciones `INFO` fuera de alcance (`reason`/`decided_at_monotonic` fuera de HMAC, frontera exacta `now == expires_at`, cota superior de TTL y fallbacks Python interactivos legados) se mantuvieron sin refactorizaciones innecesarias.
+
+### 3. Verificaciones Realmente Ejecutadas
+
+- **Compilación (`python -B -m py_compile`):** `src/runtime/approval.py`, `src/runtime/__init__.py`, `src/brain/goal_console.py`, `src/brain/goal_models.py`, `src/brain/goal_supervisor.py`, `src/brain/goal_engine.py`, `tests/test_approval_channel_n9_1.py` -> **OK (código 0)**.
+- **Ejecución ordenada de nuevas pruebas (`test_22`..`test_29`):**
+  1. `F01` (`test_22`, `test_23`, `test_24`, `test_25` con `queue.Queue` bloqueante real sin liberación manual previa): **4/4 OK**.
+  2. `F05` (`test_29`): **1/1 OK**.
+  3. `I01` (`test_26`): **1/1 OK**.
+  4. `F03` (`test_27`, incluyendo verificación real entre dos subprocesos Python independientes): **1/1 OK**.
+  5. `F02` (`test_28`): **1/1 OK**.
+- **Suite `tests.test_approval_channel_n9_1` en los 5 modos obligatorios de `F05`:**
+  1. Proceso limpio standalone sin `JARVIS_ENV` ni variables externas: **29/29 OK**.
+  2. Con `JARVIS_ENV=test`: **29/29 OK**.
+  3. Desde directorio de trabajo externo (`%TEMP%`): **29/29 OK**.
+  4. Ejecución repetida 2 veces consecutivas: **29/29 OK** y **29/29 OK**.
+  5. Comparación de tamaño y SHA-256 de archivos protegidos antes/después: **100 % idénticos**.
+- **Regresiones directas (`N5`, `N6`, `ToolRegistry`, `RuntimeReadiness`, `ApprovalChannel` — 10 módulos):** **271/271 OK** (`0` fallos, `0` errores, `0` skips).
+- **Matriz ampliada `N5–N9.1` (22 módulos: N5, N6, N7, N8, N9.1, `IntentRouter`, Multi-Brain):** **463/463 OK** (`0` fallos, `0` errores, `0` skips).
+- **Barrido global aislado del repositorio:**
+  - Módulos descubiertos: **42**
+  - Módulos ejecutados: **41**
+  - Módulos excluidos: **1** (`tests/test_logger.py`, por escritura directa sobre `jarvis_system.log`)
+  - Resultado sobre los 41 módulos ejecutados: **800/801 aprobadas**, `1` fallida (`tests.test_document_export_skill.test_25_memory_store_integrity_check`: `769 != 1218`, comprobación estática de solo lectura sobre el tamaño histórico previo de `data/memory_store.json`, preservado sin modificar conforme a §3.2), `0` errores, `0` skips.
+- **Hashes finales verificados de archivos protegidos (idénticos al estado inicial pre-remediación):**
+  - `.env`: `252` bytes, SHA-256 `7D237B4B5CE08877C3E9C3912D51D199A3D19378C9EA8D81FE0A93454BF02C78`.
+  - `data/memory_store.json`: `769` bytes, SHA-256 `E341C729855A2C7C4D678DE8E66F9A2E2E78A909D21993BA467EF82C67B88153`.
+  - `data/file_editor_audit.jsonl`: `285.678` bytes, SHA-256 `0E56D12F8CD42CCD563C5046BD0B26700B935F63C2D7672A05D0202AB661D28B`.
+  - `jarvis_system.log`: `265.311` bytes, SHA-256 `D648B20578E9C1B18C9DF2CB61495F37C9F259461F2BE04916A2E60A915084CF`.
+  - `data/experiences.db`, `data/goals/`, `data/transactions/` y `temp/`: inexistentes (`False`).

@@ -232,6 +232,7 @@ class ExecutionSupervisor:
         memory_bridge: Optional[GoalMemoryBridge] = None,
         brain_manager: Optional[Any] = None,
         approval_channel: Optional[Any] = None,
+        approval_session_id: Optional[str] = None,
         is_private_mode_fn: Optional[Callable[[], bool]] = None,
         allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
         mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = None,
@@ -252,6 +253,15 @@ class ExecutionSupervisor:
         self.memory_bridge: Optional[GoalMemoryBridge] = memory_bridge
         self.brain_manager: Optional[Any] = brain_manager
         self.approval_channel: Optional[Any] = approval_channel
+        if approval_session_id is not None:
+            clean_sid = str(approval_session_id).strip()
+            if not clean_sid or any(ch.isspace() for ch in clean_sid):
+                raise ValueError("approval_session_id debe ser un identificador no vacío sin espacios.")
+            self._approval_session_id: str = clean_sid
+        else:
+            from src.runtime.approval import get_process_approval_session_id
+
+            self._approval_session_id = get_process_approval_session_id()
         self._is_private_mode_fn: Optional[Callable[[], bool]] = is_private_mode_fn
         self._allow_history_in_private_fn: Optional[Callable[[], bool]] = allow_history_in_private_fn
         self._mutable_allowed_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = mutable_allowed_fn
@@ -308,6 +318,11 @@ class ExecutionSupervisor:
     def set_memory_bridge(self, memory_bridge: Optional[GoalMemoryBridge]) -> None:
         """Asocia o reemplaza el puente consultivo RAM N8 <-> N6."""
         self.memory_bridge = memory_bridge
+
+    @property
+    def approval_session_id(self) -> str:
+        """Identificador efímero de sesión de proceso asociado a las aprobaciones de este supervisor."""
+        return self._approval_session_id
 
     def set_approval_channel(self, approval_channel: Optional[Any]) -> None:
         """Asocia o reemplaza el canal de recogida de decisiones humanas explícitas (`ApprovalChannel`)."""
@@ -458,7 +473,7 @@ class ExecutionSupervisor:
                 f"No se puede aprobar un objetivo en estado terminal '{plan.goal.status.value}'."
             )
 
-        bound_hash = plan.bind_approval()
+        bound_hash = plan.bind_approval(session_id=self._approval_session_id)
         target_ids = set(task_ids) if task_ids is not None else {
             task.task_id for task in plan.sensitive_tasks()
         }
@@ -485,14 +500,14 @@ class ExecutionSupervisor:
         self._persist(plan, "approval_granted", {"approved_task_ids": approved_ids})
         return approved_ids
 
-    @staticmethod
     def _enforce_task_approval_binding(
+        self,
         plan: GoalPlan,
         task: GoalTask,
         *,
         require_approval: bool = False,
     ) -> None:
-        """Exige vínculo explícito, no vacío y coincidente entre `task.approval_hash`, `plan.approval_bound_hash` y `plan_hash`."""
+        """Exige vínculo explícito, vigente en la sesión del proceso actual, entre tarea y `plan_hash`."""
         must_validate = (
             require_approval
             or task.requires_approval
@@ -510,6 +525,13 @@ class ExecutionSupervisor:
                 reason
                 or f"La subtarea sensible '{task.task_id}' requiere aprobación explícita vinculada al hash vigente del plan."
             )
+        if task.status not in TERMINAL_TASK_STATUSES:
+            sess_id = getattr(plan, "approval_session_id", None)
+            if not isinstance(sess_id, str) or not sess_id.strip() or sess_id != self._approval_session_id:
+                raise GoalAuthorizationError(
+                    f"La aprobación de '{task.task_id}' en el plan '{plan.plan_id}' pertenece a un proceso o sesión "
+                    "anterior cuya clave efímera ya no existe; se requiere nueva confirmación humana explícita."
+                )
 
     def cancel_goal(self, plan: GoalPlan, *, reason: str = "Cancelado por el usuario.") -> GoalPlan:
         """Cancela ordenadamente las tareas pendientes preservando las ya completadas."""
@@ -570,6 +592,23 @@ class ExecutionSupervisor:
                 f"El plan '{plan.plan_id}' contiene parámetros o categorías de riesgo inconsistentes con su firma aprobada."
             )
         validate_plan_dag(plan.tasks, plan.limits)
+
+        # F03: Las aprobaciones humanas N6 son efímeras respecto del proceso actual; si el plan
+        # fue restaurado en un nuevo proceso/sesión, revocamos aprobaciones no terminales para
+        # exigir nueva confirmación humana antes de ejecutar, preservando integridad estructural.
+        stale_revoked_ids = plan.invalidate_stale_session_approvals(self._approval_session_id)
+        if stale_revoked_ids:
+            plan.record_event(
+                "stale_session_approval_invalidated",
+                "Aprobaciones previas invalidadas tras reinicio de proceso/sesión; se requiere nueva confirmación explícita.",
+                to_status=plan.goal.status.value,
+                details={"invalidated_task_ids": stale_revoked_ids},
+            )
+            self._persist(
+                plan,
+                "stale_session_approval_invalidated",
+                {"invalidated_task_ids": stale_revoked_ids},
+            )
 
         pending_sensitive_initial = [
             t for t in plan.tasks if t.requires_approval and not t.approval_granted and t.status not in TERMINAL_TASK_STATUSES
