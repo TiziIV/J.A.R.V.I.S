@@ -95,11 +95,28 @@ _AMBIGUOUS_EXACT: frozenset[str] = frozenset(
         "mejorá todo",
         "hazlo mejor",
         "hacelo mejor",
+        "hacelo",
         "arreglalo",
         "arréglalo",
+        "arregla eso",
+        "arreglá eso",
         "arregla todo",
         "optimiza",
         "optimizá",
+        "optimiza eso",
+        "optimizá eso",
+        "analiza eso",
+        "analizá eso",
+        "analizalo",
+        "modifica eso",
+        "modificá eso",
+        "modificalo",
+        "edita eso",
+        "editá eso",
+        "editalo",
+        "cambia eso",
+        "cambiá eso",
+        "cambialo",
         "hace algo",
         "haz algo",
         "quiero mejorar",
@@ -111,6 +128,20 @@ _AMBIGUOUS_EXACT: frozenset[str] = frozenset(
         "exporta",
         "exportá",
     }
+)
+
+# Expresiones deícticas que refieren a un programa, juego o archivo sin identificarlo.
+_UNRESOLVED_DEICTIC_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:este|esta|ese|esa|aquel|aquella)\s+"
+        r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|proceso|ventana)\b"
+    ),
+    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion)\s+anterior\b"),
+)
+
+_DEICTIC_TARGET_VERB_RE: re.Pattern[str] = re.compile(
+    r"\b(?:arregla|arreglalo|modifica|modificalo|edita|editalo|cambia|cambialo|"
+    r"analiza|analizalo|optimiza|optimizalo)\s+(?:eso|esto|aquello|lo\s+mismo|lo\s+anterior)\b"
 )
 
 _KNOWN_GAMES_AND_APPS: tuple[str, ...] = (
@@ -290,10 +321,11 @@ class GoalUnderstandingEngine:
         extra = (clarification_text or "").strip()
         if not extra:
             raise GoalPlanningError("La aclaración proporcionada no puede estar vacía.")
+        seed_context = self._extract_explicit_clarification_anchor(extra, base=goal.context)
         combined = f"{goal.raw_input}. Aclaración del usuario: {extra}"
         updated = self.interpret(
             combined,
-            initial_context=goal.context,
+            initial_context=seed_context,
             explicit_constraints=goal.constraints,
             untrusted_n8_context=untrusted_n8_context,
             run_ai_enrichment=run_ai_enrichment,
@@ -301,6 +333,45 @@ class GoalUnderstandingEngine:
         updated.goal_id = goal.goal_id
         updated.created_at = goal.created_at
         return updated
+
+    @staticmethod
+    def _extract_explicit_clarification_anchor(
+        clarification_text: str,
+        *,
+        base: Optional[GoalContext] = None,
+    ) -> GoalContext:
+        """Extrae un objetivo concreto nombrado explícitamente en una aclaración (jamás desde N8)."""
+        ctx = GoalContext.from_dict(base.to_dict()) if base else GoalContext()
+        if ctx.target_app:
+            return ctx
+        norm = _strip_accents_lower(clarification_text)
+        anchor_match = re.search(
+            r"\b(?:es\s+para|me\s+refiero\s+a|el\s+juego\s+es|el\s+programa\s+es|"
+            r"la\s+aplicacion\s+es|la\s+app\s+es)\s+(?:el\s+|la\s+)?([a-z0-9][a-z0-9_.\- ]{1,38})",
+            norm,
+        )
+        if anchor_match:
+            candidate = anchor_match.group(1).strip(" .,:;!?")
+            candidate_norm = _strip_accents_lower(candidate)
+            has_deixis = any(p.search(candidate_norm) for p in _UNRESOLVED_DEICTIC_PATTERNS)
+            generic_words = {
+                "eso",
+                "esto",
+                "aquello",
+                "algo",
+                "nada",
+                "todo",
+                "uno",
+                "cualquiera",
+                "programa",
+                "juego",
+                "aplicacion",
+                "app",
+                "archivo",
+            }
+            if candidate and not has_deixis and candidate_norm not in generic_words:
+                ctx.target_app = candidate
+        return ctx
 
     def _extract_constraints(
         self,
@@ -393,7 +464,9 @@ class GoalUnderstandingEngine:
             return GoalType.OPTIMIZATION
         if _URL_RE.search(raw_input) or any(tok in normalized for tok in ("investiga", "investigar", "busca", "buscar", "web", "fuente", "articulo", "documentacion")):
             return GoalType.RESEARCH
-        if any(tok in normalized for tok in ("edita", "editar", "modifica", "modificar", "config", "archivo", "abre", "abrir", "protocolo", "volumen")):
+        if any(tok in normalized for tok in ("analiz",)):
+            return GoalType.DIAGNOSTIC
+        if any(tok in normalized for tok in ("edita", "editar", "modifica", "modificar", "config", "archivo", "abre", "abrir", "abri", "abreme", "abrime", "protocolo", "volumen")):
             return GoalType.AUTOMATION
         return GoalType.GENERAL
 
@@ -405,10 +478,31 @@ class GoalUnderstandingEngine:
     ) -> tuple[bool, list[str]]:
         normalized = re.sub(r"[^\w\sáéíóúüñ]", " ", raw_input.lower()).strip()
         collapsed = " ".join(normalized.split())
-        if _strip_accents_lower(collapsed) in {_strip_accents_lower(item) for item in _AMBIGUOUS_EXACT}:
+        norm_no_acc = _strip_accents_lower(collapsed)
+        if norm_no_acc in {_strip_accents_lower(item) for item in _AMBIGUOUS_EXACT}:
             return True, [
                 "¿Qué sistema, archivo, aplicación o tema específico deseas abordar?",
                 "¿Prefieres solo un diagnóstico informativo o autorizar modificaciones posteriores?",
+            ]
+
+        # Expresiones deícticas ("este programa", "este juego", "esa aplicación", "el archivo anterior"):
+        # requieren aclaración inequívoca antes de construir un plan que pueda derivar en cambios.
+        deictic_matches = [
+            match.group(0).strip()
+            for pattern in _UNRESOLVED_DEICTIC_PATTERNS
+            for match in pattern.finditer(norm_no_acc)
+        ]
+        if not deictic_matches:
+            verb_deictic = _DEICTIC_TARGET_VERB_RE.search(norm_no_acc)
+            if verb_deictic:
+                deictic_matches.append(verb_deictic.group(0).strip())
+
+        if deictic_matches and not context.target_app and not context.target_paths and not context.extra.get("urls"):
+            joined = ", ".join(dict.fromkeys(deictic_matches))
+            return True, [
+                f"Indicaste una referencia ambigua ({joined}) sin identificar un objetivo concreto. "
+                "¿A qué aplicación, juego o archivo específico deseas referirte?",
+                "¿Prefieres únicamente una consulta o análisis de solo lectura antes de planificar acciones?",
             ]
 
         meaningful_tokens = [
@@ -421,7 +515,7 @@ class GoalUnderstandingEngine:
             or context.target_paths
             or context.extra.get("urls")
             or any(
-                kw in _strip_accents_lower(collapsed)
+                kw in norm_no_acc
                 for kw in (
                     "pc",
                     "cpu",
@@ -447,7 +541,6 @@ class GoalUnderstandingEngine:
             ]
 
         # Si el usuario pide explícitamente editar/modificar sin indicar archivo, ruta ni juego.
-        norm_no_acc = _strip_accents_lower(collapsed)
         if goal_type == GoalType.AUTOMATION and any(
             v in norm_no_acc for v in ("editar archivo", "modificar archivo", "cambiar configuracion", "editar configuracion")
         ):

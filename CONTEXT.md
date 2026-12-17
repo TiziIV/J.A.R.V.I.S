@@ -2071,3 +2071,55 @@ Remediación focalizada sobre el commit base auditado `7b4bae8a5e3ebf7caf92cbbb4
   - `prompts_history.txt`: `934.976` bytes (SHA-256 `13C0AB111877BD29C4B4B7937A51014AC84BC82CA1DAE810C7EFBDEEC6C675C6`) al inicio -> `952.636` bytes (SHA-256 `92F2443B51A1ED2BA4C7A2F9F32CCEE67657E798C8BFD184AD5CB73035D714FB`) tras registrar el prompt actual conforme a `AGENTS.md`, e idéntico tras todas las pruebas.
   - `data/experiences.db`, `data/goals/`, `data/transactions/`: inexistentes (`False`).
 - **Estado de certificación y limitaciones:** N9.1 / Tarea 4 (`JarvisRuntime`) **CERTIFICADA** en su alcance de runtime, aislamiento de logger y regresiones focalizadas. Permanecen fuera de ejecución automática `tests/test_logger.py` (excluida expresamente para no escribir en `jarvis_system.log` productivo) y la validación física manual de micrófono/wake word/Whisper CUDA/altavoces en hardware real. N9.2, N9.3 y N10 continúan fuera de alcance.
+
+---
+
+## Fase N9.2 — Integración de Lenguaje Natural (`Natural Language Integration`)
+
+### Fase 1 / Bloque 1 — Normalización determinista del lenguaje natural e interpretación de intenciones (2026-12-17)
+
+- **Alcance e invariantes preservadas:** se implementaron exclusivamente mejoras acotadas de normalización determinista, interpretación de intenciones, manejo de referencias deícticas/ambiguas y guardas de rechazo de políticas, sin construir `NaturalLanguageCoordinator` (Bloque 2), sin cablear `BrainManager.process_turn()` ni consola/voz, sin modificar permisos ni `requires_approval_by_default` en `ToolRegistry`, manteniendo `use_ai=False` por defecto en `GoalEngine` y sin habilitar ejecución autónoma (`N9.3`).
+- **Archivos modificados y creados:**
+  - `src/brain/intent_router.py`:
+    - Normalización `_normalize_text()` y alias público `normalize_text()` con eliminación previa de caracteres de formato invisible (`unicodedata.category == "Cf"`) y puntuación tipográfica unicode extendida (`¿¡«»“”‘’´…—–•·`).
+    - `_strip_courtesy_wrappers()` e `_is_negated_or_hypothetical()` para tolerar español estándar y rioplatense (voseo, enclíticos, imperativos y fórmulas corteses como «Abrí...», «Quiero abrir...», «Podés abrir...», «Subí el volumen», «Copiá al portapapeles...») impidiendo que negaciones, condicionales o preguntas conceptuales disparen habilidades locales.
+    - `detect_local_skill()` ampliado para voseo/imperativos sobre los 10 caminos deterministas del catálogo público, manteniendo estricto el contrato `call_tool` / `clarify` / `None`, validación vía `ToolRegistry.validate_call(..., ExecutionChannel.DIRECT_SKILL)` y rechazo de blancos genéricos/deícticos en `app_launcher` (devolviendo `clarify` en lugar de inventar una app), además de evitar colisionar con consultas de aplicaciones abiertas/procesos activos pertenecientes a N7 (`SystemInfoSkill` sigue limitado a CPU/RAM).
+    - `detect_policy_rejection()`, `DeterministicIntentCategory` (`DIRECT_SKILL`, `QUERY_N7_STATE`, `GOAL_CANDIDATE`, `CLARIFY`, `REJECT_POLICY`, `CHAT_OR_LLM`), `DeterministicIntentResult` (siempre `authorized=False`, consultando `ToolRegistry.requires_approval_by_default` e `is_mutable_call`) y `classify_intent_deterministically()`. En `analyze_intent()` se integró el bloqueo temprano ante evasiones de políticas (`REJECT_POLICY`) sin alterar el flujo de preguntas informativas ni el aislamiento de bloques externos no confiables.
+  - `src/brain/goal_understanding.py`:
+    - Detección determinista de expresiones deícticas sin objetivo inequívoco (`_UNRESOLVED_DEICTIC_PATTERNS`, `_DEICTIC_TARGET_VERB_RE` para «este programa», «este juego», «esa aplicación», «el archivo anterior», «arreglá eso», etc.) en `_detect_ambiguity()` y ampliación de `_AMBIGUOUS_EXACT` cuando no existen `target_app`, `target_paths` ni `urls` confiables.
+    - Resolución segura de objetivos nombrados explícitamente durante `apply_clarification()` mediante `_extract_explicit_clarification_anchor()` (nunca desde memoria N8 ni `untrusted_n8_context`).
+  - `tests/test_intent_router_n9_2_b1.py` (nuevo): **13/13 OK** en `0.665 s` (y revalidado en bloque completo) cubriendo normalización rioplatense/voseo/imperativos/bordes Unicode/negaciones, clasificación diferenciada sin colapsar categorías, fronteras de seguridad (`requires_approval_by_default`, cero ejecución desde el router, invariancia de `REJECT_POLICY` ante reformulaciones/ofuscación sin bloquear preguntas educativas) y deixis/N8 en `GoalUnderstandingEngine` + `GoalEngine`, ejecutado con `IsolatedLoggingContext`, `JARVIS_ENV=test` y `temp/jarvis_test_isolated/`.
+- **Pruebas y regresiones ejecutadas bajo aislamiento (`IsolatedLoggingContext` + `JARVIS_ENV=test`):**
+  - Bloque 1 (14 suites, `268/268 OK`, `0` fallos, `0` errores, `0` skips):
+    - `tests.test_intent_router_n9_2_b1`: **13/13 OK**
+    - `tests.test_tool_registry`: **17/17 OK**
+    - `tests.test_tool_registry_b1`: **14/14 OK**
+    - `tests.test_tool_registry_b2`: **12/12 OK**
+    - `tests.test_tool_registry_b3`: **12/12 OK**
+    - `tests.test_runtime_readiness_n9_1`: **38/38 OK**
+    - `tests.test_approval_channel_n9_1`: **29/29 OK**
+    - `tests.test_jarvis_runtime_n9_1`: **16/16 OK**
+    - `tests.test_logger_isolation_n9_1`: **5/5 OK**
+    - `tests.test_intent_router_chaos`: **34/34 OK**
+    - `tests.test_llm_routing`: **5/5 OK**
+    - `tests.test_brain_deliberation`: **29/29 OK**
+    - `tests.test_goal_engine`: **27/27 OK**
+    - `tests.test_continuous_session_and_protocols`: **17/17 OK**
+  - Bloque 2 N5/N7/N8/Argon (5 suites, `146/146 OK`, `0` fallos, `0` errores, `0` skips):
+    - `tests.test_file_editor_and_chain`: **82/82 OK** (`24.523 s`)
+    - `tests.test_context_awareness_n7`: **31/31 OK** (`14.499 s`)
+    - `tests.test_memory_n8_lifecycle`: **10/10 OK** (`18.224 s`)
+    - `tests.test_memory_n8_consultative_n6`: **7/7 OK**
+    - `tests.test_tool_registry_argon_f01_f02`: **16/16 OK** (`5.900 s`)
+  - Regresión directa de extracción web:
+    - `tests.test_web_extraction_skill`: **26/26 OK** (`7.454 s`)
+  - Total ejecutado tras los últimos cambios funcionales: **440/440** pruebas aprobadas en **20** suites bajo aislamiento de logging. `tests/test_logger.py` permaneció excluida explícitamente por escribir en el log productivo.
+  - Verificaciones estáticas previas a documentación y repetidas tras editar `CONTEXT.md`: `py_compile` sobre archivos Python modificados/nuevos y `git diff --check`.
+- **Integridad de datos protegidos (verificada idéntica antes y después de todas las suites):**
+  - `.env`: `252` bytes, SHA-256 `7D237B4B5CE08877C3E9C3912D51D199A3D19378C9EA8D81FE0A93454BF02C78`.
+  - `data/memory_store.json`: `769` bytes, SHA-256 `E341C729855A2C7C4D678DE8E66F9A2E2E78A909D21993BA467EF82C67B88153`.
+  - `data/file_editor_audit.jsonl`: `285.678` bytes, SHA-256 `0E56D12F8CD42CCD563C5046BD0B26700B935F63C2D7672A05D0202AB661D28B`.
+  - `jarvis_system.log`: `284.931` bytes, SHA-256 `C0AD86D9594C15C0060C69641E1B9F8C154CF776818DDC5E41FB4841252F1C8B` (estado actual preservado sin alteraciones).
+  - `prompts_history.txt`: `952.636` -> `966.550` bytes (SHA-256 `8665B2C9580EEDF63F893C5AC70E3F335CC0A867C07080B6680E5DFC7EC337BC`) tras registrar el prompt del Bloque 1 conforme a `AGENTS.md`, e invariante durante todas las pruebas.
+  - `data/experiences.db`, `data/goals/`, `data/transactions/`: inexistentes (`False`).
+- **Pendientes y próximos pasos (fuera de alcance del Bloque 1):** construcción de `NaturalLanguageCoordinator` (Bloque 2), cableado progresivo en `BrainManager.process_turn()` y sesión interactiva/voz (Bloques 3–4), cierre del gap de `TaskDecomposer` para `web_search` en investigaciones sin URL explícita y validación física pendiente en hardware de voz (N9.1).

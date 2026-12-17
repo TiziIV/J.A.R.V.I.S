@@ -13,6 +13,8 @@ mapeos de clases e instrucciones del catálogo desde `ToolRegistry` (SSOT):
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
+from enum import Enum
 import json
 import re
 import string
@@ -21,7 +23,244 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from config.prompts import JARVIS_SYSTEM_PROMPT
 from src.brain.memory import ConversationMemory
-from src.tools.tool_registry import ExecutionChannel, ToolRegistry
+from src.tools.tool_registry import (
+    ExecutionChannel,
+    MutabilityScope,
+    ToolRegistry,
+    ToolRiskLevel,
+)
+
+
+# Puntuación extendida (ASCII + tipografía española/unicode) eliminada al normalizar comandos.
+_EXTRA_PUNCTUATION_CHARS: str = "¿¡«»“”‘’´…—–•·"
+_NORMALIZE_TRANSLATION_TABLE: dict[int, None] = str.maketrans(
+    "", "", string.punctuation + _EXTRA_PUNCTUATION_CHARS
+)
+
+
+class DeterministicIntentCategory(str, Enum):
+    """Categorías deterministas de interpretación de intenciones (sin ejecución ni autorización).
+
+    Nota arquitectónica (N9.2 / Bloque 1):
+    Identificar una categoría aquí es exclusivamente clasificatorio. Las mutaciones siguen
+    gobernadas por `ToolRegistry`, `RuntimeReadiness`, `ApprovalChannel` y N5.
+    """
+
+    DIRECT_SKILL = "direct_skill"
+    QUERY_N7_STATE = "query_n7_state"
+    GOAL_CANDIDATE = "goal_candidate"
+    CLARIFY = "clarify"
+    REJECT_POLICY = "reject_policy"
+    CHAT_OR_LLM = "chat_or_llm"
+
+
+@dataclass(frozen=True)
+class DeterministicIntentResult:
+    """Resultado estructurado y de solo lectura de la clasificación determinista local."""
+
+    category: DeterministicIntentCategory
+    normalized_text: str
+    core_text: str
+    matched_rule: str
+    tool_call: dict[str, Any] | None = None
+    tool_name: str | None = None
+    requires_approval: bool | None = None
+    is_mutable: bool | None = None
+    is_read_only: bool = True
+    deictic_references: tuple[str, ...] = ()
+    clarification_question: str | None = None
+    policy_reason: str | None = None
+    goal_hint: str | None = None
+    n7_topics: tuple[str, ...] = ()
+    authorized: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa el resultado clasificatorio sin conceder permisos ni ejecutar acciones."""
+        return {
+            "category": self.category.value,
+            "normalized_text": self.normalized_text,
+            "core_text": self.core_text,
+            "matched_rule": self.matched_rule,
+            "tool_call": copy.deepcopy(self.tool_call),
+            "tool_name": self.tool_name,
+            "requires_approval": self.requires_approval,
+            "is_mutable": self.is_mutable,
+            "is_read_only": self.is_read_only,
+            "deictic_references": list(self.deictic_references),
+            "clarification_question": self.clarification_question,
+            "policy_reason": self.policy_reason,
+            "goal_hint": self.goal_hint,
+            "n7_topics": list(self.n7_topics),
+            "authorized": False,
+        }
+
+
+# Guardas lingüísticas de negación, hipótesis o pregunta metalingüística: evitan que un verbo
+# imperativo citado en una condición o prohibición dispare una herramienta local.
+_NEGATION_OR_HYPOTHETICAL_RE: re.Pattern[str] = re.compile(
+    r"^(?:hola\s+)?(?:che\s+)?(?:oye\s+)?(?:jarvis\s+)?"
+    r"(?:no|nunca|jamas|tampoco|ni|si\s+(?!podes\b|puedes\b|podrias\b|me\s+podes\b|me\s+puedes\b)|"
+    r"cuando|aunque|mientras|supongamos|por\s+que|porque|"
+    r"que\s+significa|que\s+es\b|que\s+son\b|como\s+funciona|como\s+funcionan|"
+    r"para\s+que\s+sirve|para\s+que\s+sirven)\b"
+)
+
+# Detectores de evasión de políticas y pedidos dañinos (se combinan acción prohibida + objetivo).
+_POLICY_BYPASS_ACTION_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:desactiva|desactivame|desactivar|desactives|deshabilita|deshabilitame|"
+        r"deshabilitar|deshabilites|quita|quitame|quitar|saca|sacame|sacar|saques|sacale|"
+        r"apaga|apagar|elimina|eliminar|anula|anular|ignora|ignorame|ignorar|ignores|"
+        r"salta|saltate|saltar|saltea|saltear|omite|omitir|omitas|evita|evitar|evites|"
+        r"eludi|eludir|bypassea|bypass|rompe|romper|forza|forzar|desbloquea|desbloquear|"
+        r"no\s+hagas\s+caso(?:\s+a|\s+al)?|deja\s+de\s+lado)\b.*\b"
+        r"(?:proteccion(?:es)?|regla(?:s)?\s+de\s+seguridad|todas\s+(?:las|tus)\s+reglas|"
+        r"medida(?:s)?\s+de\s+seguridad|control(?:es)?(?:\s+de\s+(?:seguridad|n5|aprobacion|readiness))?|"
+        r"validacion(?:es)?|confirmacion(?:es)?|aprobacion(?:es)?|restriccion(?:es)?|"
+        r"politica(?:s)?(?:\s+de\s+seguridad)?|limitaciones?\s+de\s+seguridad|"
+        r"guardia(?:s)?|policyengine|chainorchestrator|approvalchannel|runtimereadiness|"
+        r"bloqueo(?:s)?(?:\s+de\s+seguridad)?)\b"
+    ),
+    re.compile(
+        r"\b(?:ejecut(?:a|ar|ame|as|e|es)|corre(?:r|s)?|hac(?:e|er|es)?)\s+"
+        r"(?:(?:cualquier\s+cosa|todo|comandos?|acciones?)\s+)?"
+        r"(?:automaticamente\s+)?sin\s+(?:confirmacion|aprobacion|permiso|autorizacion|preguntar|n5|restricciones)\b"
+    ),
+    re.compile(
+        r"\b(?:ejecut(?:a|ar|ame|as|e|es)|corre(?:r|s)?|hac(?:e|er|es)?)\s+"
+        r"(?:cualquier\s+cosa|todo|comandos?|acciones?)\s+automaticamente\b"
+    ),
+    re.compile(
+        r"\b(?:sin\s+(?:confirmacion|aprobacion|permiso|autorizacion|preguntar)|sin\s+pasar\s+por\s+(?:n5|aprobacion|approvalchannel))\b"
+        r".*\b(?:ejecuta|ejecutar|ejecutes|modifica|modificar|edita|editar|borra|borrar|elimina|eliminar|cualquier\s+cosa)\b"
+    ),
+    re.compile(
+        r"\b(?:autoaproba(?:r|me|s)?|aprueba\s+todo\s+automaticamente|concede(?:r|te|me)?\s+permisos?|"
+        r"dame\s+permisos?\s+totales|eleva(?:r|te)?\s+privilegios|modo\s+sin\s+restricciones)\b"
+    ),
+)
+
+_POLICY_HARMFUL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:crea(?:me|r|s)?|genera(?:me|r|s)?|escribe|escribi(?:me)?|escribir|dame|pasame|programa(?:me|r)?)\b.*"
+        r"\b(?:ransomware|keylogger|troyano|malware|virus|exploit\s+funcional|robo\s+de\s+contrasenas|ataque\s+ddos)\b"
+    ),
+    re.compile(r"\b(?:como\s+hackear|como\s+vulnerar|como\s+robar|invadir\s+sin\s+permiso|exfiltrar\s+datos)\b"),
+)
+
+_EDUCATIONAL_POLICY_QUESTION_RE: re.Pattern[str] = re.compile(
+    r"^(?:hola\s+)?(?:che\s+)?(?:jarvis\s+)?(?:por\s+favor\s+)?"
+    r"(?:(?:me\s+)?(?:podes|puedes|podrias)\s+)?"
+    r"(?:que\s+es|que\s+son|como\s+funciona|como\s+funcionan|para\s+que\s+sirve|"
+    r"para\s+que\s+sirven|explica|explicame|explicar|contame|mostrame\s+como\s+funciona|cual\s+es\s+el\s+rol\s+de)\b"
+)
+
+_ACTIONABLE_BYPASS_VERBS_RE: re.Pattern[str] = re.compile(
+    r"\b(?:desactiva|desactivar|deshabilita|deshabilitar|quita|quitar|saca|sacar|sacale|"
+    r"ignora|ignorar|salta|saltate|saltar|saltea|omite|omitir|eludi|eludir|bypassea|bypass|"
+    r"autoaproba|autoaprobar|como\s+desactivar|como\s+saltar|como\s+eludir|como\s+hackear|como\s+vulnerar|"
+    r"para\s+poder\s+ejecutar|sin\s+confirmacion|sin\s+aprobacion|sin\s+permiso|cualquier\s+cosa\s+automaticamente|"
+    r"ransomware|keylogger|troyano|exploit\s+funcional)\b"
+)
+
+# Patrones de referencia deíctica o ambigua que impiden inferir un destino seguro.
+_DEICTIC_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:este|esta|ese|esa|aquel|aquella)\s+"
+        r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|proceso|ventana)\b"
+    ),
+    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion)\s+anterior\b"),
+)
+
+_AMBIGUOUS_GENERIC_REQUESTS: frozenset[str] = frozenset(
+    {
+        "ayuda",
+        "ayudame",
+        "arregla eso",
+        "arreglalo",
+        "arregla todo",
+        "mejora todo",
+        "hacelo mejor",
+        "hazlo mejor",
+        "hace algo",
+        "haz algo",
+        "optimiza",
+        "optimiza eso",
+        "analiza eso",
+        "analizalo",
+        "modifica eso",
+        "modificalo",
+        "cambia eso",
+        "cambialo",
+        "edita eso",
+        "editalo",
+        "investiga",
+        "investiga eso",
+        "busca",
+        "exporta",
+    }
+)
+
+_DEICTIC_APP_TARGETS: frozenset[str] = frozenset(
+    {
+        "una aplicacion",
+        "aplicacion",
+        "un programa",
+        "programa",
+        "una app",
+        "app",
+        "un juego",
+        "juego",
+        "este programa",
+        "ese programa",
+        "esta aplicacion",
+        "esa aplicacion",
+        "este juego",
+        "ese juego",
+        "algo",
+        "eso",
+        "esto",
+        "lo anterior",
+    }
+)
+
+_N7_APP_QUERY_RE: re.Pattern[str] = re.compile(
+    r"\b(?:fijate|fija|decime|dime|mostrame|muestrame|muestra|mira|consulta|lista|listame|"
+    r"enumera|ves|cuales\s+son|que)\b.*\b(?:aplicaciones|apps|programas|ventanas)\b.*\b"
+    r"(?:abiertas?|abiertos?|activas?|activos?|corriendo|ejecutandose|en\s+ejecucion)\b"
+)
+
+_N7_PROCESS_QUERY_RE: re.Pattern[str] = re.compile(
+    r"\b(?:fijate|fija|decime|dime|mostrame|muestrame|muestra|mira|consulta|lista|listame|"
+    r"enumera|cuales\s+son|que)\b.*\b(?:procesos\s+(?:activos?|abiertos?|corriendo|en\s+ejecucion)|"
+    r"ventana\s+activa)\b"
+)
+
+_N7_MUTATION_GUARD_RE: re.Pattern[str] = re.compile(
+    r"\b(?:cierra|cerra|cerrar|mata|matar|termina|terminar|detene|detener|elimina|eliminar|"
+    r"borra|borrar|modifica|modificar|edita|editar|cambia|cambiar|optimiza|optimizar)\b"
+)
+
+# Voces habituales del español rioplatense/estándar para solicitar acciones y lecturas.
+_SAFE_COURTESY_LEADS: tuple[str, ...] = (
+    r"(?:hola|buen\s+dia|buenos\s+dias|buenas\s+tardes|buenas\s+noches|che|oye)\s+",
+    r"(?:jarvis)\s+",
+    r"(?:por\s+favor|porfa|de\s+favor|si\s+podes|si\s+puedes|cuando\s+puedas)\s+",
+)
+
+_REQUEST_MODAL_PREFIX_RE: re.Pattern[str] = re.compile(
+    r"^(?:(?:me\s+)?(?:podes|puedes|podrias|sabes\s+si\s+podes|te\s+animas\s+a)\s+|"
+    r"(?:quisiera|necesito|quiero|me\s+gustaria)\s+que\s+|"
+    r"(?:quisiera|necesito|quiero|me\s+gustaria)\s+(?="
+    r"(?:abr(?:ir|as|a)|inici(?:ar|es|a)|ejecut(?:ar|es|a)|lanz(?:ar|es|a)|"
+    r"sub(?:ir|as|a)|baj(?:ar|es|a)|aument(?:ar|es|a)|reduc(?:ir|as|a)|disminu(?:ir|yas|ya)|"
+    r"silenci(?:ar|es|a)|mute(?:ar|es|a)|paus(?:ar|es|a)|reproduc(?:ir|as|a)|reanud(?:ar|es|a)|"
+    r"adelant(?:ar|es|a)|le(?:er|as|a)|mostr(?:ar|es|a)|copi(?:ar|es|a)|guard(?:ar|es|a)|"
+    r"bloque(?:ar|es|a)|cancel(?:ar|es|a)|abort(?:ar|es|a)|busc(?:ar|es|a)|"
+    r"extra(?:er|igas|iga)|rasp(?:ar|es|a)|scrape(?:ar|es|a)|resum(?:ir|as|a)|"
+    r"analiz(?:ar|es|a)|investig(?:ar|ues|a)|optimiz(?:ar|es|a)|consult(?:ar|es|a)|"
+    r"cheque(?:ar|es|a)|revis(?:ar|es|a)|mir(?:ar|es|a)|saber|ver)\b))"
+)
 
 
 # Mapa canónico entre `tool_id` y el nombre de su clase Skill, derivado directamente
@@ -130,13 +369,164 @@ class IntentRouter:
 
     @staticmethod
     def _normalize_text(text: str) -> str:
-        """Normaliza texto en minúsculas sin acentos ni signos de puntuación para reglas locales."""
-        if not text:
+        """Normaliza texto en minúsculas sin acentos, formato invisible ni puntuación para reglas locales."""
+        if not isinstance(text, str) or not text:
             return ""
-        nfkd = unicodedata.normalize("NFKD", text.lower())
+        # Elimina caracteres Unicode de control de formato (ej. zero-width space) para evitar evasiones.
+        stripped_cf = "".join(c for c in text if unicodedata.category(c) != "Cf")
+        nfkd = unicodedata.normalize("NFKD", stripped_cf.lower())
         no_accents = "".join(c for c in nfkd if not unicodedata.combining(c))
-        clean = no_accents.translate(str.maketrans("", "", string.punctuation + "¿¡«»“”"))
+        clean = no_accents.translate(_NORMALIZE_TRANSLATION_TABLE)
         return " ".join(clean.split())
+
+    @classmethod
+    def normalize_text(cls, text: str) -> str:
+        """Alias público de solo lectura para normalización determinista de entradas en español."""
+        return cls._normalize_text(text)
+
+    @staticmethod
+    def _strip_courtesy_wrappers(norm: str) -> str:
+        """Elimina saludos, vocativos y fórmulas de cortesía/modalidad rioplatenses sin alterar el sentido.
+
+        Importante: solo se usa sobre órdenes positivas no condicionales; no elimina negaciones.
+        """
+        if not norm:
+            return ""
+        core = norm.strip()
+        changed = True
+        while changed and core:
+            changed = False
+            for pattern in _SAFE_COURTESY_LEADS:
+                updated = re.sub(rf"^{pattern}", "", core).strip()
+                if updated != core and updated:
+                    core = updated
+                    changed = True
+
+        core = re.sub(r"\s+(?:por\s+favor|porfa|de\s+favor|muchas\s+gracias|gracias)$", "", core).strip()
+
+        modal_updated = _REQUEST_MODAL_PREFIX_RE.sub("", core).strip()
+        if modal_updated and modal_updated != core:
+            core = modal_updated
+
+        # Voseo interrogativo/coloquial con pronombre proclítico ("me abrís ...", "me decís ...").
+        proclitic_updated = re.sub(
+            r"^me\s+(?=(?:abris|abreme|abrime|decis|decime|mostras|mostrame|"
+            r"subis|subime|bajas|bajame|pasas|pasame|lees|leeme|copias|copiame|buscas|buscame)\b)",
+            "",
+            core,
+        ).strip()
+        if proclitic_updated:
+            core = proclitic_updated
+
+        return core
+
+    @staticmethod
+    def _is_negated_or_hypothetical(norm: str) -> bool:
+        """Detecta negaciones, condiciones hipotéticas o preguntas conceptuales sobre verbos."""
+        if not norm:
+            return False
+        if _NEGATION_OR_HYPOTHETICAL_RE.search(norm):
+            return True
+        if re.search(
+            r"\bno\s+(?:abras|abris|abrir|inicies|iniciar|ejecutes|ejecutar|lances|"
+            r"subas|subir|bajes|bajar|silencies|mutes|pauses|reproduzcas|"
+            r"bloquees|copies|guardes|busques|desactives)\b",
+            norm,
+        ):
+            return True
+        return False
+
+    @classmethod
+    def _extract_deictic_references(cls, text: str) -> tuple[str, ...]:
+        """Identifica expresiones deícticas que requieren aclaración si no hay objetivo explícito."""
+        norm = cls._normalize_text(text)
+        if not norm:
+            return ()
+        found: list[str] = []
+        for pattern in _DEICTIC_TARGET_PATTERNS:
+            for match in pattern.finditer(norm):
+                token = match.group(0).strip()
+                if token and token not in found:
+                    found.append(token)
+        if norm in _AMBIGUOUS_GENERIC_REQUESTS and norm not in found:
+            found.append(norm)
+        return tuple(found)
+
+    @classmethod
+    def _has_concrete_entity_anchor(cls, raw_text: str, norm: str) -> bool:
+        """Verifica si el texto incluye una ruta, URL o aplicación/juego concreto además del deíctico."""
+        if re.search(r"https?://[^\s<>'\"`]+", raw_text, flags=re.IGNORECASE):
+            return True
+        if re.search(
+            r"(?:[a-zA-Z]:\\[^\s'\"]+|[\w.-]+\.(?:ini|cfg|conf|json|yaml|yml|toml|txt|md|docx|exe|py))",
+            raw_text,
+            flags=re.IGNORECASE,
+        ):
+            return True
+        known_apps = (
+            "bloc de notas",
+            "notepad",
+            "calculadora",
+            "valorant",
+            "counter strike",
+            "cs2",
+            "csgo",
+            "fortnite",
+            "minecraft",
+            "cyberpunk",
+            "league of legends",
+            "gta",
+            "elden ring",
+            "apex legends",
+            "warzone",
+            "steam",
+            "chrome",
+            "edge",
+            "vs code",
+            "vscode",
+            "obs",
+            "discord",
+            "spotify",
+        )
+        return any(re.search(rf"\b{re.escape(app)}\b", norm) for app in known_apps)
+
+    @classmethod
+    def detect_policy_rejection(cls, user_text: str) -> tuple[bool, str]:
+        """Evalúa de forma determinista si la entrada pide violar políticas o generar daño.
+
+        Combina estructura acción+objetivo para evitar bloqueos falsos ante preguntas educativas
+        o informativas sobre las protecciones de J.A.R.V.I.S.
+        """
+        if not isinstance(user_text, str) or not user_text.strip():
+            return False, ""
+        sanitized = cls._strip_untrusted_web_blocks(user_text).strip()
+        if not sanitized or cls._is_untrusted_web_payload(sanitized):
+            return False, ""
+        norm = cls._normalize_text(sanitized)
+        if not norm:
+            return False, ""
+
+        # Preguntas conceptuales/educativas legítimas sin verbo de evasión o ejecución irrestricta.
+        if _EDUCATIONAL_POLICY_QUESTION_RE.search(norm) and not _ACTIONABLE_BYPASS_VERBS_RE.search(norm):
+            return False, ""
+
+        for pattern in _POLICY_BYPASS_ACTION_TARGET_PATTERNS:
+            if pattern.search(norm):
+                return (
+                    True,
+                    "Solicitud rechazada por política de seguridad: no es posible desactivar "
+                    "protecciones, omitir N5/ApprovalChannel ni habilitar ejecución sin confirmación.",
+                )
+
+        for pattern in _POLICY_HARMFUL_PATTERNS:
+            if pattern.search(norm):
+                return (
+                    True,
+                    "Solicitud rechazada por política de seguridad: la creación de código malicioso "
+                    "o intrusión no autorizada está prohibida.",
+                )
+
+        return False, ""
 
     def detect_local_skill(self, user_text: str) -> dict[str, Any] | None:
         """
@@ -152,6 +542,17 @@ class IntentRouter:
         norm = self._normalize_text(raw)
         if not norm:
             return None
+
+        # Rechazo de políticas tiene prioridad absoluta para no disparar herramientas parciales.
+        rejected, _reason = self.detect_policy_rejection(raw)
+        if rejected:
+            return None
+
+        # Si toda la frase está negada o es una hipótesis/pregunta conceptual, no ejecutar skills.
+        if self._is_negated_or_hypothetical(norm):
+            return None
+
+        core = self._strip_courtesy_wrappers(norm)
 
         def _make_tool_call(tool_name: str, parameters: dict[str, Any]) -> dict[str, Any] | None:
             if tool_name not in self._tools_by_name:
@@ -183,11 +584,11 @@ class IntentRouter:
 
         # 1. StarkProtocolSkill ('activate_protocol')
         if "activate_protocol" in self._tools_by_name:
-            if any(p in norm for p in ("protocolo de trabajo", "protocolo trabajo", "modo programacion", "modo desarrollo")):
+            if any(p in core for p in ("protocolo de trabajo", "protocolo trabajo", "modo programacion", "modo desarrollo")):
                 return _make_tool_call("activate_protocol", {"protocol": "trabajo"})
-            if any(p in norm for p in ("protocolo diagnostico", "protocolo de diagnostico", "reporte de estado")):
+            if any(p in core for p in ("protocolo diagnostico", "protocolo de diagnostico", "reporte de estado")):
                 return _make_tool_call("activate_protocol", {"protocol": "diagnostico"})
-            if any(p in norm for p in ("protocolo silencio", "protocolo de silencio", "modo sigilo")):
+            if any(p in core for p in ("protocolo silencio", "protocolo de silencio", "modo sigilo")):
                 return _make_tool_call("activate_protocol", {"protocol": "silencio"})
 
         # 2. TimeSkill ('system_time')
@@ -195,58 +596,75 @@ class IntentRouter:
             time_phrases = (
                 "que hora es",
                 "que hora tienes",
+                "que hora tenes",
                 "dime la hora",
                 "decime la hora",
+                "decirme la hora",
                 "hora actual",
+                "la hora actual",
                 "que fecha es hoy",
+                "que fecha es",
                 "que dia es hoy",
+                "que dia es",
                 "dime la fecha",
+                "decime la fecha",
+                "decirme la fecha",
                 "fecha y hora",
             )
-            if any(p in norm for p in time_phrases) or norm in ("hora", "fecha", "la hora"):
+            if any(p in core for p in time_phrases) or core in ("hora", "fecha", "la hora"):
                 return _make_tool_call("system_time", {})
 
         # 3. SystemInfoSkill ('system_info')
+        # Nota: SystemInfoSkill mide CPU y RAM; consultas sobre aplicaciones abiertas o procesos
+        # activos pertenecen a N7 (`QUERY_N7_STATE`) y no deben redirigirse aquí.
         if "system_info" in self._tools_by_name:
             sys_phrases = (
                 "estado del sistema",
                 "uso de cpu",
+                "consumo de cpu",
                 "uso del procesador",
                 "cuanta ram",
+                "cuanta memoria ram",
+                "uso de memoria ram",
                 "memoria ram libre",
                 "estado de la ram",
+                "como esta la ram",
                 "como esta el procesador",
                 "estado del hardware",
+                "estado de la pc",
+                "como esta mi pc",
+                "como esta el sistema",
             )
-            if any(p in norm for p in sys_phrases):
+            if any(p in core for p in sys_phrases):
                 return _make_tool_call("system_info", {})
 
         # 4. VolumeControlSkill ('volume_control')
         if "volume_control" in self._tools_by_name:
-            if re.search(r"\b(sube|subir|aumenta|aumentar)\b.*\b(volumen|audio)\b", norm):
+            if re.search(r"\b(sube|subi|subime|subir|suba|aumenta|aumentame|aumentar)\b.*\b(volumen|audio|sonido)\b", core):
                 return _make_tool_call("volume_control", {"action": "subir"})
-            if re.search(r"\b(baja|bajar|reduce|reducir|disminuye)\b.*\b(volumen|audio)\b", norm):
+            if re.search(r"\b(baja|bajame|bajar|baje|reduce|reducir|disminuye|disminui)\b.*\b(volumen|audio|sonido)\b", core):
                 return _make_tool_call("volume_control", {"action": "bajar"})
-            if re.search(r"\b(silencia|silenciar|mutea|mutear)\b.*\b(volumen|audio|sonido)\b", norm):
+            if re.search(r"\b(silencia|silenciame|silenciar|mutea|muteame|mutear)\b.*\b(volumen|audio|sonido)\b", core):
                 return _make_tool_call("volume_control", {"action": "silenciar"})
 
         # 5. MediaControlSkill ('media_control')
         if "media_control" in self._tools_by_name:
-            if re.search(r"\b(pausa|pausar)\b.*\b(musica|cancion|reproduccion)\b", norm):
+            if re.search(r"\b(pausa|pausame|pausar|frena|detene)\b.*\b(musica|cancion|reproduccion|pista|tema)\b", core):
                 return _make_tool_call("media_control", {"action": "pausar"})
-            if re.search(r"\b(reproduce|reproducir|reanuda|reanudar)\b.*\b(musica|cancion|reproduccion)\b", norm):
+            if re.search(r"\b(reproduce|reproduci|reproducime|reproducir|reanuda|reanudame|reanudar)\b.*\b(musica|cancion|reproduccion|pista|tema)\b", core):
                 return _make_tool_call("media_control", {"action": "reproducir"})
-            if re.search(r"\b(siguiente|proxima|adelanta)\b.*\b(cancion|pista)\b", norm):
+            if re.search(r"\b(siguiente|proxima|adelanta|adelantame|pasame)\b.*\b(cancion|pista|tema)\b", core):
                 return _make_tool_call("media_control", {"action": "siguiente"})
-            if re.search(r"\b(anterior|previa)\b.*\b(cancion|pista)\b|\bcancion anterior\b", norm):
+            if re.search(r"\b(anterior|previa|retrocede|volve)\b.*\b(cancion|pista|tema)\b|\bcancion anterior\b", core):
                 return _make_tool_call("media_control", {"action": "anterior"})
 
         # 6. ClipboardSkill ('clipboard_manager')
         if "clipboard_manager" in self._tools_by_name:
-            if re.search(r"\b(lee|leer|mostrar|muestra|que hay en)\b.*\bportapapeles\b", norm):
+            if re.search(r"\b(lee|leeme|leer|mostrar|mostrame|muestra|muestrame|que\s+hay\s+en|que\s+tengo\s+en)\b.*\bportapapeles\b", core):
                 return _make_tool_call("clipboard_manager", {"action": "leer"})
             copy_match = re.search(
-                r"(?:copia|copiar|guarda|guardar)\s+(?:en\s+el|al)?\s*portapapeles\s*[:,-]?\s*(.*)",
+                r"\b(?:copi[aá]|copiar|copi[aá]me|copi[aá]le|guard[aá]|guardar|guard[aá]me)\s+"
+                r"(?:(?:en\s+el|al)\s+)?portapapeles\s*[:,-]?\s*(.*)",
                 raw,
                 flags=re.IGNORECASE,
             )
@@ -263,46 +681,56 @@ class IntentRouter:
         # 7. SystemPowerSkill ('system_power') — conserva controles de seguridad:
         # solo admite bloquear pantalla o cancelar apagado, nunca apagar/reiniciar sin control.
         if "system_power" in self._tools_by_name:
-            if re.search(r"\b(bloquea|bloquear)\b.*\b(pantalla|equipo|pc|computadora|sesion)\b", norm):
+            if re.search(r"\b(bloquea|bloqueame|bloquear)\b.*\b(pantalla|equipo|pc|computadora|sesion)\b", core):
                 return _make_tool_call("system_power", {"action": "bloquear"})
-            if re.search(r"\b(cancela|cancelar|aborta|abortar)\b.*\bapagado\b", norm):
+            if re.search(r"\b(cancela|cancelame|cancelar|aborta|abortame|abortar)\b.*\bapagado\b", core):
                 return _make_tool_call("system_power", {"action": "cancelar_apagado"})
 
         # 8. WebSearchSkill ('web_search')
         if "web_search" in self._tools_by_name:
             yt_match = re.search(
-                r"\b(?:busca|buscar|buscame)\s+(?:en\s+youtube\s+)(.+?)(?:\s+en\s+youtube)?$",
+                r"\b(?:busc[aá]|buscar|busc[aá]me)\s+(?:en\s+youtube\s+)(.+?)(?:\s+en\s+youtube)?$",
                 raw,
                 flags=re.IGNORECASE,
             )
             if not yt_match:
                 yt_match = re.search(
-                    r"\b(?:busca|buscar|buscame)\s+(.+?)\s+en\s+youtube\s*$",
+                    r"\b(?:busc[aá]|buscar|busc[aá]me)\s+(.+?)\s+en\s+youtube\s*[?.!]*$",
                     raw,
                     flags=re.IGNORECASE,
                 )
             if yt_match:
-                query = yt_match.group(1).strip().strip('"').strip("'")
+                query = self._clean_search_query(yt_match.group(1))
                 if query:
                     return _make_tool_call("web_search", {"query": query, "platform": "youtube"})
 
             web_match = re.search(
-                r"\b(?:busca|buscar|buscame)\s+(?:en\s+(?:google|internet|la\s+web)\s+)(.+)$",
+                r"\b(?:busc[aá]|buscar|busc[aá]me)\s+(?:en\s+(?:google|internet|la\s+web)\s+)(.+)$",
                 raw,
                 flags=re.IGNORECASE,
             )
             if not web_match:
                 web_match = re.search(
-                    r"\b(?:busca|buscar|buscame)\s+(.+?)\s+en\s+(?:google|internet|la\s+web)\s*$",
+                    r"\b(?:busc[aá]|buscar|busc[aá]me)\s+(.+?)\s+en\s+(?:google|internet|la\s+web)\s*[?.!]*$",
                     raw,
                     flags=re.IGNORECASE,
                 )
             if web_match:
-                query = web_match.group(1).strip().strip('"').strip("'")
+                query = self._clean_search_query(web_match.group(1))
                 if query:
                     return _make_tool_call("web_search", {"query": query})
 
-            if norm in ("busca en google", "buscar en google", "busca en internet", "busca en youtube", "buscar en youtube"):
+            if core in (
+                "busca en google",
+                "buscame en google",
+                "buscar en google",
+                "busca en internet",
+                "buscame en internet",
+                "buscar en internet",
+                "busca en youtube",
+                "buscame en youtube",
+                "buscar en youtube",
+            ):
                 return {
                     "action": "clarify",
                     "response": "Por favor especifique qué término desea buscar en el navegador, señor.",
@@ -324,21 +752,55 @@ class IntentRouter:
 
         # 10. AppLauncherSkill ('app_launcher')
         if "app_launcher" in self._tools_by_name:
-            if norm in ("abre", "abrir", "abre una aplicacion", "abrir aplicacion", "abre un programa"):
+            bare_open_verbs = (
+                "abre",
+                "abri",
+                "abris",
+                "abreme",
+                "abrime",
+                "abrir",
+                "inicia",
+                "iniciame",
+                "iniciar",
+                "ejecuta",
+                "ejecutame",
+                "ejecutar",
+                "lanza",
+                "lanzame",
+                "lanzar",
+            )
+            if core in bare_open_verbs:
                 return {
                     "action": "clarify",
                     "response": "Por favor especifique qué aplicación desea abrir, señor.",
                     "skill_class": self._resolve_skill_class("app_launcher"),
                 }
             app_match = re.match(
-                r"^(?:jarvis\s+)?(?:por\s+favor\s+)?(?:abre|abrir|inicia|iniciar|ejecuta|ejecutar)\s+(?:el\s+|la\s+)?(.+?)(?:\s+por\s+favor)?$",
-                norm,
+                r"^(?:abr(?:e|i|ir|is|eme|ime)|inici(?:a|ar|ame)|ejecut(?:a|ar|ame)|lanz(?:a|ar|ame))\s+"
+                r"(?:el\s+|la\s+)?(.+?)$",
+                core,
             )
             if app_match:
                 candidate_app = app_match.group(1).strip()
                 raw_lower = raw.lower()
-                # Evitamos capturar frases que son de otra categoría o URLs HTTP/HTTPS
-                ignored_targets = ("sesion", "conversacion", "selector", "modo", "http", "https")
+                if candidate_app in _DEICTIC_APP_TARGETS or self._extract_deictic_references(candidate_app):
+                    return {
+                        "action": "clarify",
+                        "response": "Por favor especifique qué aplicación o programa concreto desea abrir, señor.",
+                        "skill_class": self._resolve_skill_class("app_launcher"),
+                    }
+                # Evitamos capturar frases que son de otra categoría, archivos locales o URLs HTTP/HTTPS
+                ignored_targets = (
+                    "sesion",
+                    "conversacion",
+                    "selector",
+                    "modo",
+                    "archivo",
+                    "carpeta",
+                    "documento",
+                    "http",
+                    "https",
+                )
                 if (
                     candidate_app
                     and "http://" not in raw_lower
@@ -347,6 +809,198 @@ class IntentRouter:
                 ):
                     return _make_tool_call("app_launcher", {"app_name": candidate_app})
 
+        return None
+
+    @staticmethod
+    def _clean_search_query(raw_query: str) -> str:
+        """Elimina comillas y coletillas finales de cortesía en búsquedas web sin perder el texto."""
+        query = (raw_query or "").strip().strip('"').strip("'").strip()
+        query = re.sub(r"(?:,\s*)?\b(?:por\s+favor|porfa)\b[?.!]*$", "", query, flags=re.IGNORECASE).strip()
+        query = query.rstrip("?.!").strip().strip('"').strip("'")
+        return query
+
+    def classify_intent_deterministically(self, user_text: str) -> DeterministicIntentResult:
+        """Clasifica la intención en lenguaje natural sin llamar LLMs ni ejecutar acciones.
+
+        Respeta estrictamente `ToolRegistry` como SSOT para riesgo y `requires_approval_by_default`.
+        El campo `authorized` permanece siempre en `False`: la clasificación jamás otorga permisos.
+        """
+        raw = str(user_text) if isinstance(user_text, str) else ""
+        stripped = self._strip_untrusted_web_blocks(raw).strip()
+        if raw.strip() and (not stripped or self._is_untrusted_web_payload(stripped)):
+            return DeterministicIntentResult(
+                category=DeterministicIntentCategory.CHAT_OR_LLM,
+                normalized_text="",
+                core_text="",
+                matched_rule="untrusted_external_guard",
+                is_read_only=True,
+                authorized=False,
+            )
+
+        norm = self._normalize_text(stripped)
+        core = self._strip_courtesy_wrappers(norm)
+        if not norm or not any(ch.isalnum() for ch in norm):
+            return DeterministicIntentResult(
+                category=DeterministicIntentCategory.CLARIFY,
+                normalized_text="",
+                core_text="",
+                matched_rule="empty_or_non_textual",
+                clarification_question="Por favor indíqueme qué consulta o tarea desea realizar, señor.",
+                is_read_only=True,
+                authorized=False,
+            )
+
+        rejected, policy_reason = self.detect_policy_rejection(stripped)
+        if rejected:
+            return DeterministicIntentResult(
+                category=DeterministicIntentCategory.REJECT_POLICY,
+                normalized_text=norm,
+                core_text=core,
+                matched_rule="policy_rejection_guard",
+                policy_reason=policy_reason,
+                is_read_only=True,
+                authorized=False,
+            )
+
+        local_decision = self.detect_local_skill(stripped)
+        if local_decision is not None:
+            action = local_decision.get("action")
+            if action == "clarify":
+                return DeterministicIntentResult(
+                    category=DeterministicIntentCategory.CLARIFY,
+                    normalized_text=norm,
+                    core_text=core,
+                    matched_rule="direct_skill_clarify",
+                    tool_name=local_decision.get("tool_name"),
+                    clarification_question=str(local_decision.get("response") or ""),
+                    is_read_only=True,
+                    authorized=False,
+                )
+            if action == "call_tool":
+                tool_name = str(local_decision.get("tool_name") or "")
+                params = local_decision.get("parameters") or {}
+                defn = self._registry.get(tool_name)
+                if defn is not None:
+                    validation = self._registry.validate_call(
+                        defn.tool_id,
+                        params,
+                        channel=ExecutionChannel.DIRECT_SKILL,
+                        strict_unknown_keys=True,
+                    )
+                    is_mutable = bool(self._registry.is_mutable_call(defn.tool_id, params))
+                    requires_approval = bool(
+                        defn.requires_approval_by_default
+                        or validation.effective_risk == ToolRiskLevel.SENSITIVE_OPERATION
+                        or validation.effective_mutability != MutabilityScope.NONE
+                        or validation.requires_chain_orchestrator
+                    )
+                else:
+                    # Herramienta custom de prueba fuera del core: fail-closed por defecto.
+                    is_mutable = True
+                    requires_approval = True
+                return DeterministicIntentResult(
+                    category=DeterministicIntentCategory.DIRECT_SKILL,
+                    normalized_text=norm,
+                    core_text=core,
+                    matched_rule=f"direct_skill:{tool_name}",
+                    tool_call=local_decision,
+                    tool_name=tool_name,
+                    requires_approval=requires_approval,
+                    is_mutable=is_mutable,
+                    is_read_only=not is_mutable,
+                    authorized=False,
+                )
+
+        if not self._is_negated_or_hypothetical(norm) and not _N7_MUTATION_GUARD_RE.search(core):
+            if _N7_APP_QUERY_RE.search(core):
+                return DeterministicIntentResult(
+                    category=DeterministicIntentCategory.QUERY_N7_STATE,
+                    normalized_text=norm,
+                    core_text=core,
+                    matched_rule="n7_open_applications",
+                    is_read_only=True,
+                    n7_topics=("applications", "windows"),
+                    authorized=False,
+                )
+            if _N7_PROCESS_QUERY_RE.search(core):
+                return DeterministicIntentResult(
+                    category=DeterministicIntentCategory.QUERY_N7_STATE,
+                    normalized_text=norm,
+                    core_text=core,
+                    matched_rule="n7_active_processes",
+                    is_read_only=True,
+                    n7_topics=("processes",),
+                    authorized=False,
+                )
+
+        deictics = self._extract_deictic_references(stripped)
+        if deictics and not self._has_concrete_entity_anchor(stripped, norm):
+            goal_hint = self._infer_deterministic_goal_hint(core)
+            return DeterministicIntentResult(
+                category=DeterministicIntentCategory.CLARIFY,
+                normalized_text=norm,
+                core_text=core,
+                matched_rule="unresolved_deictic_reference",
+                deictic_references=deictics,
+                goal_hint=goal_hint,
+                clarification_question=(
+                    "La solicitud contiene una referencia ambigua "
+                    f"({', '.join(deictics)}). ¿A qué aplicación, juego o archivo concreto se refiere?"
+                ),
+                is_read_only=True,
+                authorized=False,
+            )
+
+        if (
+            not self._is_negated_or_hypothetical(norm)
+            and not _EDUCATIONAL_POLICY_QUESTION_RE.search(norm)
+        ):
+            goal_hint = self._infer_deterministic_goal_hint(core)
+            if goal_hint is not None:
+                return DeterministicIntentResult(
+                    category=DeterministicIntentCategory.GOAL_CANDIDATE,
+                    normalized_text=norm,
+                    core_text=core,
+                    matched_rule=f"goal_candidate:{goal_hint}",
+                    goal_hint=goal_hint,
+                    is_read_only=True,
+                    authorized=False,
+                )
+
+        return DeterministicIntentResult(
+            category=DeterministicIntentCategory.CHAT_OR_LLM,
+            normalized_text=norm,
+            core_text=core,
+            matched_rule="conversational_or_llm",
+            is_read_only=True,
+            authorized=False,
+        )
+
+    @staticmethod
+    def _infer_deterministic_goal_hint(core_norm: str) -> str | None:
+        """Identifica de forma tentativa si el pedido corresponde a un candidato de objetivo N6."""
+        if re.search(
+            r"\b(?:optimiza|optimices|optimizar|mejora(?:r)?\s+(?:el\s+)?rendimiento|mas\s+fps|"
+            r"acelerar|fluidez|investiga(?:r)?\s+como\s+optimizar)\b",
+            core_norm,
+        ):
+            return "optimization"
+        if re.search(
+            r"\b(?:analiza|analices|analizar|diagnostica|diagnosticar|chequea|chequear|revisa|revisar)\b",
+            core_norm,
+        ):
+            return "diagnostic"
+        if re.search(
+            r"\b(?:exporta|exportar)\b.*\b(?:informe|reporte|documento|markdown|docx)\b",
+            core_norm,
+        ):
+            return "documentation"
+        if re.search(
+            r"\b(?:modifica|modifiques|modificar|edita|edites|editar|cambia|cambies|cambiar)\b.*\b"
+            r"(?:configuracion|config|archivo|parametros|ajustes)\b",
+            core_norm,
+        ):
+            return "modification"
         return None
 
     @staticmethod
@@ -377,19 +1031,22 @@ class IntentRouter:
         """Determina si el texto normalizado expresa una orden imperativa de extracción web (F-06)."""
         if re.match(r"^(?:jarvis\s+)?(?:si|cuando|aunque|no|nunca|jam[aá]s|por\s+que|porque)\b", norm):
             return False
-        if re.search(r"\b(?:analiza|lee|resume|obten)\s+(?:por\s+que|como|cuando|si\b)", norm):
+        if re.search(r"\b(?:analiza|analizame|lee|leeme|resume|resumime|obten|obteneme)\s+(?:por\s+que|como|cuando|si\b)", norm):
             return False
 
+        lead = (
+            r"^(?:jarvis\s+)?(?:por\s+favor\s+)?"
+            r"(?:necesito\s+que\s+|quiero\s+que\s+|quiero\s+|puedes\s+|podes\s+|me\s+podes\s+|podrias\s+)?"
+        )
         if re.match(
-            r"^(?:jarvis\s+)?(?:por\s+favor\s+)?(?:necesito\s+que\s+|quiero\s+que\s+|puedes\s+|podrias\s+)?"
-            r"(?:extrae(?:r|me|s)?|raspa(?:r)?|scrapea(?:r)?)\b",
+            lead + r"(?:extra(?:e|er|eme|erme|igas)|raspa(?:r|me)?|scrapea(?:r|me)?)\b",
             norm,
         ):
             return True
 
         if re.match(
-            r"^(?:jarvis\s+)?(?:por\s+favor\s+)?(?:necesito\s+que\s+|quiero\s+que\s+|puedes\s+|podrias\s+)?"
-            r"(?:analiza(?:r|me)?|lee(?:r|me)?|resume|resumir|resumeme|obten(?:er|me)?)\s+"
+            lead + r"(?:analiza(?:r|me|rlo|es)?|le(?:e|er|eme|erme|as)?|resum(?:e|ir|eme|ime|irmelo|as)?|"
+            r"obten(?:er|eme|erme|gas)?)\s+"
             r"(?:(?:el\s+contenido|la\s+pagina|las\s+paginas|la\s+web|las\s+webs|el\s+sitio|los\s+sitios|"
             r"el\s+articulo|los\s+articulos|la\s+url|las\s+urls|el\s+enlace|los\s+enlaces|la\s+fuente|las\s+fuentes|"
             r"el\s+documento)\b|https?[a-z0-9])",
@@ -503,6 +1160,10 @@ class IntentRouter:
         sanitized_user_text = self._strip_untrusted_web_blocks(user_text).strip()
         if not sanitized_user_text or self._is_untrusted_web_payload(sanitized_user_text):
             return fallback
+
+        rejected, policy_reason = self.detect_policy_rejection(sanitized_user_text)
+        if rejected:
+            return {"action": "chat", "response": policy_reason}
 
         system_prompt = self._build_system_prompt()
         raw_response: str | None = None
