@@ -58,6 +58,13 @@ from src.runtime.readiness import (
     resolve_runtime_n8_db_path,
 )
 from src.runtime.jarvis_runtime import JarvisRuntime, RuntimeLifecycleError, RuntimeState
+from src.runtime.nl_coordinator import (
+    CoordinationResult,
+    CoordinationRouteKind,
+    CoordinationStatus,
+    NaturalLanguageCoordinator,
+    PreparedToolDispatch,
+)
 
 __all__ = [
     "ApprovalChannel",
@@ -70,11 +77,16 @@ __all__ = [
     "ApprovalTargetBinding",
     "ApprovalTargetKind",
     "ConsoleApprovalChannel",
+    "CoordinationResult",
+    "CoordinationRouteKind",
+    "CoordinationStatus",
     "N5InspectionStatus",
     "N5ReadinessReport",
     "N8InspectionStatus",
     "N8ReadinessReport",
+    "NaturalLanguageCoordinator",
     "PROCESS_APPROVAL_SESSION_ID",
+    "PreparedToolDispatch",
     "RuntimeReadiness",
     "JarvisRuntime",
     "RuntimeLifecycleError",

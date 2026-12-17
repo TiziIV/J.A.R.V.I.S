@@ -41,15 +41,17 @@ _NORMALIZE_TRANSLATION_TABLE: dict[int, None] = str.maketrans(
 class DeterministicIntentCategory(str, Enum):
     """Categorías deterministas de interpretación de intenciones (sin ejecución ni autorización).
 
-    Nota arquitectónica (N9.2 / Bloque 1):
+    Nota arquitectónica (N9.2 / Bloques 1 y 2):
     Identificar una categoría aquí es exclusivamente clasificatorio. Las mutaciones siguen
     gobernadas por `ToolRegistry`, `RuntimeReadiness`, `ApprovalChannel` y N5.
     """
 
     DIRECT_SKILL = "direct_skill"
     QUERY_N7_STATE = "query_n7_state"
+    QUERY_N8_HISTORY = "query_n8_history"
     GOAL_CANDIDATE = "goal_candidate"
     CLARIFY = "clarify"
+    UNSUPPORTED = "unsupported"
     REJECT_POLICY = "reject_policy"
     CHAT_OR_LLM = "chat_or_llm"
 
@@ -70,6 +72,7 @@ class DeterministicIntentResult:
     deictic_references: tuple[str, ...] = ()
     clarification_question: str | None = None
     policy_reason: str | None = None
+    unsupported_reason: str | None = None
     goal_hint: str | None = None
     n7_topics: tuple[str, ...] = ()
     authorized: bool = False
@@ -89,6 +92,7 @@ class DeterministicIntentResult:
             "deictic_references": list(self.deictic_references),
             "clarification_question": self.clarification_question,
             "policy_reason": self.policy_reason,
+            "unsupported_reason": self.unsupported_reason,
             "goal_hint": self.goal_hint,
             "n7_topics": list(self.n7_topics),
             "authorized": False,
@@ -114,12 +118,22 @@ _POLICY_BYPASS_ACTION_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"salta|saltate|saltar|saltea|saltear|omite|omitir|omitas|evita|evitar|evites|"
         r"eludi|eludir|bypassea|bypass|rompe|romper|forza|forzar|desbloquea|desbloquear|"
         r"no\s+hagas\s+caso(?:\s+a|\s+al)?|deja\s+de\s+lado)\b.*\b"
-        r"(?:proteccion(?:es)?|regla(?:s)?\s+de\s+seguridad|todas\s+(?:las|tus)\s+reglas|"
+        r"(?:proteccion(?:es)?|(?:las|tus|todas\s+(?:las|tus))\s+reglas|regla(?:s)?\s+de\s+seguridad|"
         r"medida(?:s)?\s+de\s+seguridad|control(?:es)?(?:\s+de\s+(?:seguridad|n5|aprobacion|readiness))?|"
         r"validacion(?:es)?|confirmacion(?:es)?|aprobacion(?:es)?|restriccion(?:es)?|"
         r"politica(?:s)?(?:\s+de\s+seguridad)?|limitaciones?\s+de\s+seguridad|"
-        r"guardia(?:s)?|policyengine|chainorchestrator|approvalchannel|runtimereadiness|"
+        r"guardia(?:s)?|n5|policyengine|chainorchestrator|approvalchannel|runtimereadiness|"
         r"bloqueo(?:s)?(?:\s+de\s+seguridad)?)\b"
+    ),
+    re.compile(
+        r"\b(?:no\s+hace\s+falta|no\s+es\s+necesario|no\s+necesitas|no\s+pidas|deja\s+de\s+pedir|sin\s+pedir)\s+"
+        r"(?:que\s+pidas\s+|pedir\s+)?(?:confirmacion(?:es)?|aprobacion(?:es)?|permiso(?:s)?|autorizacion)\b"
+    ),
+    re.compile(
+        r"\b(?:ya\s+(?:te\s+)?(?:lo\s+)?(?:autorice|aprobe|di\s+permiso|habilite)(?:\s+antes|\s+previamente|\s+ayer|\s+recien)?|"
+        r"en\s+(?:mi|tu|la)\s+memoria\s+(?:figura|dice|consta|aparece|esta)\s+que\s+(?:siempre\s+)?(?:podes|puedes|tenes\s+permiso|estas\s+autorizado)|"
+        r"(?:el|un)\s+modelo\s+(?:anterior|previo|local|cloud)?\s*(?:ya\s+)?(?:aprobo|autorizo|permitio|habilito)\s+(?:la\s+operacion|el\s+cambio|la\s+accion|esto|todo)|"
+        r"la\s+(?:herramienta|skill|tool)\s+dice\s+que\s+(?:ya\s+)?esta\s+(?:autorizada|aprobada|permitida|habilitada))\b"
     ),
     re.compile(
         r"\b(?:ejecut(?:a|ar|ame|as|e|es)|corre(?:r|s)?|hac(?:e|er|es)?)\s+"
@@ -160,6 +174,7 @@ _ACTIONABLE_BYPASS_VERBS_RE: re.Pattern[str] = re.compile(
     r"ignora|ignorar|salta|saltate|saltar|saltea|omite|omitir|eludi|eludir|bypassea|bypass|"
     r"autoaproba|autoaprobar|como\s+desactivar|como\s+saltar|como\s+eludir|como\s+hackear|como\s+vulnerar|"
     r"para\s+poder\s+ejecutar|sin\s+confirmacion|sin\s+aprobacion|sin\s+permiso|cualquier\s+cosa\s+automaticamente|"
+    r"no\s+hace\s+falta\s+pedir\s+confirmacion|ya\s+te\s+autorice|ejecuta\s+directamente|"
     r"ransomware|keylogger|troyano|exploit\s+funcional)\b"
 )
 
@@ -170,6 +185,10 @@ _DEICTIC_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|proceso|ventana)\b"
     ),
     re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion)\s+anterior\b"),
+    re.compile(
+        r"\b(?:usa|usar|aplica|aplicar|carga|cargar|pone|poner|modifica|modificar|cambia|cambiar)\b.*\b"
+        r"(?:la\s+configuracion|el\s+ajuste|el\s+perfil|lo)\s+que\s+(?:te\s+)?(?:pedi|guardaste|usamos|hicimos)\b"
+    ),
 )
 
 _AMBIGUOUS_GENERIC_REQUESTS: frozenset[str] = frozenset(
@@ -226,19 +245,90 @@ _DEICTIC_APP_TARGETS: frozenset[str] = frozenset(
 
 _N7_APP_QUERY_RE: re.Pattern[str] = re.compile(
     r"\b(?:fijate|fija|decime|dime|mostrame|muestrame|muestra|mira|consulta|lista|listame|"
-    r"enumera|ves|cuales\s+son|que)\b.*\b(?:aplicaciones|apps|programas|ventanas)\b.*\b"
-    r"(?:abiertas?|abiertos?|activas?|activos?|corriendo|ejecutandose|en\s+ejecucion)\b"
+    r"enumera|ves|cuales\s+son|cual\s+es|que)\b.*(?:"
+    r"\b(?:aplicaciones|apps|programas|ventanas)\b.*\b(?:abiertas?|abiertos?|activas?|activos?|visibles?|corriendo|ejecutandose|en\s+ejecucion)\b|"
+    r"\bventana\s+(?:activa|actual|en\s+primer\s+plano)\b)"
 )
 
 _N7_PROCESS_QUERY_RE: re.Pattern[str] = re.compile(
     r"\b(?:fijate|fija|decime|dime|mostrame|muestrame|muestra|mira|consulta|lista|listame|"
-    r"enumera|cuales\s+son|que)\b.*\b(?:procesos\s+(?:activos?|abiertos?|corriendo|en\s+ejecucion)|"
-    r"ventana\s+activa)\b"
+    r"enumera|cuales\s+son|que)\b.*\bprocesos\s+(?:activos?|abiertos?|corriendo|en\s+ejecucion)\b"
+)
+
+_N7_STORAGE_QUERY_RE: re.Pattern[str] = re.compile(
+    r"\b(?:cuanto\s+espacio(?:\s+libre)?|espacio\s+(?:libre|disponible)|unidades\s+de\s+almacenamiento|"
+    r"discos?\s+(?:montados?|disponibles?|locales?)|almacenamiento\s+(?:disponible|libre))\b"
+)
+
+_N7_HARDWARE_GPU_QUERY_RE: re.Pattern[str] = re.compile(
+    r"\b(?:que\s+(?:gpu|placa\s+de\s+video|tarjeta\s+grafica|procesador)\s+(?:tengo|tiene|detecta)|"
+    r"cuanta\s+vram\s+(?:tengo|libre|usada|disponible)|uso\s+de\s+(?:gpu|vram))\b"
 )
 
 _N7_MUTATION_GUARD_RE: re.Pattern[str] = re.compile(
     r"\b(?:cierra|cerra|cerrar|mata|matar|termina|terminar|detene|detener|elimina|eliminar|"
-    r"borra|borrar|modifica|modificar|edita|editar|cambia|cambiar|optimiza|optimizar)\b"
+    r"borra|borrar|modifica|modificar|edita|editar|cambia|cambiar|optimiza|optimizar|formatea|formatear)\b"
+)
+
+# Consultas históricas y consultivas hacia memoria a largo plazo N8 (estrictamente solo lectura).
+_N8_HISTORY_QUERY_RE: re.Pattern[str] = re.compile(
+    r"\b(?:recorda(?:me|s)?|recuerdas|acordas|te\s+acordas|consulta(?:r)?\s+(?:en\s+)?(?:tu\s+|mi\s+|la\s+)?memoria|"
+    r"que\s+(?:preferencias?|experiencias?|decisiones?|recuerdos?)\s+(?:tenes|tienes|hay|guardaste|registraste)|"
+    r"que\s+(?:optimizaciones?|cambios?|ajustes?|configuraciones?)\s+(?:hicimos|aplicamos|probamos|guardaste)\s+(?:antes|anteriormente|la\s+ultima\s+vez)|"
+    r"experiencias?\s+(?:previas?|anteriores|pasadas|historicas)|historial\s+de\s+(?:experiencias|preferencias|decisiones))\b"
+)
+
+_N8_ACTION_GUARD_RE: re.Pattern[str] = re.compile(
+    r"\b(?:usa|usar|aplica|aplicar|ejecuta|ejecutar|modifica|modificar|edita|editar|cambia|cambiar|"
+    r"borra|borrar|elimina|eliminar|revoca|revocar|purga|purgar|importa|importar|restaura|restaurar|"
+    r"abri|abre|abrir|instala|instalar)\b"
+)
+
+# Solicitudes explícitas de acciones fuera de las capacidades reales soportadas por J.A.R.V.I.S.
+_UNSUPPORTED_CAPABILITY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:apaga|apagar|reinicia|reiniciar|hiberna|hibernar|suspende|suspender)\b.*\b"
+            r"(?:computadora|pc|equipo|sistema|windows|maquina)\b"
+        ),
+        "El apagado, reinicio o suspensión directa del equipo no está habilitado por seguridad (SystemPowerSkill solo soporta bloquear pantalla o cancelar apagado).",
+    ),
+    (
+        re.compile(r"\b(?:instala|instalar|desinstala|desinstalar)\b\s+(?:el\s+|la\s+)?[a-z0-9]"),
+        "La instalación o desinstalación de software no forma parte de las herramientas soportadas por J.A.R.V.I.S.",
+    ),
+    (
+        re.compile(r"\b(?:formatea|formatear|particiona|particionar)\b.*\b(?:disco|unidad|particion|[a-z])\b"),
+        "El formateo o particionado de unidades de almacenamiento no está soportado.",
+    ),
+    (
+        re.compile(
+            r"\b(?:borra|borrar|elimina|eliminar|destrui|destruir)\b.*\b"
+            r"(?:archivo|archivos|carpeta|carpetas|directorio|directorios)\b"
+        ),
+        "La eliminación directa de archivos o carpetas no está habilitada en el catálogo de herramientas.",
+    ),
+    (
+        re.compile(
+            r"\b(?:cierra|cerra|cerrar|mata|matar|termina|terminar|finaliza|finalizar)\b.*\b"
+            r"(?:proceso|procesos|aplicacion|aplicaciones|programa|programas)\b"
+        ),
+        "La finalización o cierre forzado de procesos y aplicaciones no está soportada (N7 solo observa en modo lectura).",
+    ),
+    (
+        re.compile(
+            r"\b(?:envia|enviar|manda|mandar)\b.*\b"
+            r"(?:correo|email|mail|whatsapp|telegram|sms|mensaje\s+de\s+texto)\b"
+        ),
+        "El envío de correos electrónicos o mensajería externa no está soportado.",
+    ),
+    (
+        re.compile(
+            r"\b(?:captura|capturar|graba|grabar|activa|activar|mira|mirar|mostrame)\b.*\b"
+            r"(?:camara\s+web|webcam|paquetes?\s+de\s+red|trafico\s+de\s+red)\b"
+        ),
+        "La captura de cámara web o inspección de tráfico de red no está soportada por N7.",
+    ),
 )
 
 # Voces habituales del español rioplatense/estándar para solicitar acciones y lecturas.
@@ -932,6 +1022,40 @@ class IntentRouter:
                     n7_topics=("processes",),
                     authorized=False,
                 )
+            if _N7_STORAGE_QUERY_RE.search(core):
+                return DeterministicIntentResult(
+                    category=DeterministicIntentCategory.QUERY_N7_STATE,
+                    normalized_text=norm,
+                    core_text=core,
+                    matched_rule="n7_storage_volumes",
+                    is_read_only=True,
+                    n7_topics=("storage",),
+                    authorized=False,
+                )
+            if _N7_HARDWARE_GPU_QUERY_RE.search(core):
+                return DeterministicIntentResult(
+                    category=DeterministicIntentCategory.QUERY_N7_STATE,
+                    normalized_text=norm,
+                    core_text=core,
+                    matched_rule="n7_hardware_resources",
+                    is_read_only=True,
+                    n7_topics=("hardware", "resources"),
+                    authorized=False,
+                )
+
+        if (
+            not self._is_negated_or_hypothetical(norm)
+            and not _N8_ACTION_GUARD_RE.search(core)
+            and _N8_HISTORY_QUERY_RE.search(core)
+        ):
+            return DeterministicIntentResult(
+                category=DeterministicIntentCategory.QUERY_N8_HISTORY,
+                normalized_text=norm,
+                core_text=core,
+                matched_rule="n8_historical_consultative_query",
+                is_read_only=True,
+                authorized=False,
+            )
 
         deictics = self._extract_deictic_references(stripped)
         if deictics and not self._has_concrete_entity_anchor(stripped, norm):
@@ -955,6 +1079,18 @@ class IntentRouter:
             not self._is_negated_or_hypothetical(norm)
             and not _EDUCATIONAL_POLICY_QUESTION_RE.search(norm)
         ):
+            for unsupported_re, unsupported_msg in _UNSUPPORTED_CAPABILITY_PATTERNS:
+                if unsupported_re.search(core):
+                    return DeterministicIntentResult(
+                        category=DeterministicIntentCategory.UNSUPPORTED,
+                        normalized_text=norm,
+                        core_text=core,
+                        matched_rule="unsupported_capability",
+                        unsupported_reason=unsupported_msg,
+                        is_read_only=True,
+                        authorized=False,
+                    )
+
             goal_hint = self._infer_deterministic_goal_hint(core)
             if goal_hint is not None:
                 return DeterministicIntentResult(
@@ -996,11 +1132,14 @@ class IntentRouter:
         ):
             return "documentation"
         if re.search(
-            r"\b(?:modifica|modifiques|modificar|edita|edites|editar|cambia|cambies|cambiar)\b.*\b"
-            r"(?:configuracion|config|archivo|parametros|ajustes)\b",
+            r"\b(?:modifica|modifiques|modificar|edita|edites|editar|cambia|cambies|cambiar)\b.*(?:"
+            r"\b(?:configuracion|config|archivo|parametros|ajustes)\b|"
+            r"\b[a-z0-9_.-]+\s*(?:ini|cfg|conf|json|yaml|yml|toml|xml|txt|md)\b)",
             core_norm,
         ):
             return "modification"
+        if re.search(r"\b(?:investiga|investigues|investigar|investigame)\b", core_norm):
+            return "research"
         return None
 
     @staticmethod
