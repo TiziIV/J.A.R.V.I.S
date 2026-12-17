@@ -9,6 +9,7 @@ y fuerza la codificación UTF-8 para garantizar la compatibilidad con tildes y c
 import logging
 import os
 import sys
+from typing import Any, Optional, Union
 
 # Determinamos la ruta absoluta a la raíz del proyecto (donde reside main.py).
 # ¿Por qué se hace así?
@@ -24,42 +25,90 @@ else:
 # Ruta absoluta estricta del archivo de registro al mismo nivel que main.py
 LOG_FILE_PATH: str = os.path.abspath(os.path.join(PROJECT_ROOT, "jarvis_system.log"))
 
+STANDARD_LOG_FORMAT: str = "%(asctime)s - [%(levelname)s] - %(message)s"
+STANDARD_LOG_DATEFMT: str = "%Y-%m-%d %H:%M:%S"
+_UNSET_STREAM: Any = object()
 
-def setup_logger(name: str = "JARVIS") -> logging.Logger:
+
+def build_standard_formatter() -> logging.Formatter:
+    """Construye el formateador estándar UTF-8 utilizado por J.A.R.V.I.S."""
+    return logging.Formatter(fmt=STANDARD_LOG_FORMAT, datefmt=STANDARD_LOG_DATEFMT)
+
+
+def create_file_handler(
+    log_file: Union[str, os.PathLike[str]],
+    *,
+    level: int = logging.INFO,
+    encoding: str = "utf-8",
+    delay: bool = True,
+) -> logging.FileHandler:
+    """Crea un `FileHandler` UTF-8 con formato estándar y apertura diferida (`delay=True`).
+
+    Usar `delay=True` evita abrir el archivo en disco durante la mera importación del módulo:
+    el archivo se abre únicamente cuando se emite el primer registro real, preservando el
+    comportamiento productivo y facilitando el aislamiento en pruebas antes de emitir logs.
+    """
+    target_path = os.path.abspath(os.fspath(log_file))
+    file_handler = logging.FileHandler(target_path, encoding=encoding, delay=delay)
+    file_handler.setLevel(level)
+    file_handler.setFormatter(build_standard_formatter())
+    return file_handler
+
+
+def setup_logger(
+    name: str = "JARVIS",
+    *,
+    log_file: Optional[Union[str, os.PathLike[str]]] = None,
+    stream: Any = _UNSET_STREAM,
+    level: int = logging.INFO,
+    propagate: bool = False,
+    replace_handlers: bool = False,
+    delay: bool = True,
+) -> logging.Logger:
     """
     Configura y retorna una instancia de Logger con manejador de archivo UTF-8 y consola.
 
     Args:
         name (str): Nombre identificador del logger.
+        log_file (str | os.PathLike[str] | None): Ruta explícita opcional del archivo de log.
+            Si es `None`, utiliza `LOG_FILE_PATH` (`jarvis_system.log` en la raíz del proyecto).
+        stream (Any): Flujo de consola opcional (`sys.stdout` por defecto, `None` para omitir consola).
+        level (int): Nivel mínimo de registro (`logging.INFO` por defecto).
+        propagate (bool): Propaga o no al root logger (`False` por defecto para evitar duplicados).
+        replace_handlers (bool): Si es `True`, limpia los handlers previos antes de reconfigurar.
+        delay (bool): Retrasa la apertura física del archivo hasta el primer `emit()` (`True` por defecto).
 
     Returns:
         logging.Logger: Instancia del logger lista para escribir eventos.
     """
     custom_logger = logging.getLogger(name)
-    custom_logger.setLevel(logging.INFO)
+    custom_logger.setLevel(level)
     # Evitamos que los mensajes se propaguen al root logger y se impriman duplicados en consola
-    custom_logger.propagate = False
+    custom_logger.propagate = propagate
+
+    if replace_handlers:
+        custom_logger.handlers.clear()
 
     # Evitamos duplicación de handlers si la función se invoca múltiples veces
     if not custom_logger.handlers:
-        # Formato estándar claro con marca de tiempo, nivel de severidad y mensaje
-        formatter = logging.Formatter(
-            fmt="%(asctime)s - [%(levelname)s] - %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
+        target_log_path = LOG_FILE_PATH if log_file is None else os.path.abspath(os.fspath(log_file))
 
-        # 1. FileHandler: escribe en la raíz del proyecto con codificación UTF-8 obligatoria.
-        # Esto previene errores de codificación (UnicodeEncodeError) en consolas o sistemas Windows.
-        file_handler = logging.FileHandler(LOG_FILE_PATH, encoding="utf-8")
-        file_handler.setLevel(logging.INFO)
-        file_handler.setFormatter(formatter)
+        # 1. FileHandler: escribe con codificación UTF-8 obligatoria para soportar tildes en Windows.
+        file_handler = create_file_handler(
+            target_log_path,
+            level=level,
+            encoding="utf-8",
+            delay=delay,
+        )
         custom_logger.addHandler(file_handler)
 
-        # 2. StreamHandler: emite los mismos mensajes a la consola estándar para visualización directa.
-        console_handler = logging.StreamHandler(sys.stdout)
-        console_handler.setLevel(logging.INFO)
-        console_handler.setFormatter(formatter)
-        custom_logger.addHandler(console_handler)
+        # 2. StreamHandler: emite los mismos mensajes a la consola estándar si corresponde.
+        target_stream = sys.stdout if stream is _UNSET_STREAM else stream
+        if target_stream is not None:
+            console_handler = logging.StreamHandler(target_stream)
+            console_handler.setLevel(level)
+            console_handler.setFormatter(build_standard_formatter())
+            custom_logger.addHandler(console_handler)
 
     return custom_logger
 

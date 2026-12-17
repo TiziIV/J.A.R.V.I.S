@@ -30,6 +30,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Optional
 import unittest
@@ -80,6 +81,7 @@ from src.runtime.readiness import (
     is_mutable_skill_call,
 )
 from src.tools.skill_manager import SkillManager
+from tests.logger_isolation import IsolatedLoggingContext, snapshot_protected_paths
 
 
 PROTECTED_MEMORY_STORE: Path = (BASE_DIR / "data" / "memory_store.json").resolve()
@@ -97,13 +99,14 @@ def _file_fingerprint(path: Path) -> tuple[bool, Optional[int], Optional[str]]:
 
 
 def _real_data_snapshot() -> dict[str, Any]:
-    """Registra huella íntegra de archivos reales en `data/` y ausencia de artefactos nuevos."""
+    """Registra huella íntegra de archivos reales en `data/` y archivos protegidos del repo."""
     return {
         "memory_store": _file_fingerprint(PROTECTED_MEMORY_STORE),
         "audit_log": _file_fingerprint(PROTECTED_AUDIT_LOG),
         "has_experiences_db": (REAL_DATA_DIR / "experiences.db").exists(),
         "has_goals_dir": (REAL_DATA_DIR / "goals").exists(),
         "has_transactions_dir": (REAL_DATA_DIR / "transactions").exists(),
+        "protected_paths": snapshot_protected_paths(base_dir=BASE_DIR),
     }
 
 
@@ -193,15 +196,28 @@ class TestRuntimeReadinessN91(unittest.TestCase):
         self.journal_dir: Path = self.run_root / "transactions"
         self.audit_log_path: Path = self.run_root / "logs" / "file_ops.jsonl"
         self.db_path: Path = self.run_root / "experiences.db"
+        self._ext_log_tmp = tempfile.TemporaryDirectory(prefix="jarvis_n91_readiness_log_")
+        self._logging_ctx = IsolatedLoggingContext(Path(self._ext_log_tmp.name))
+        self._logging_ctx.__enter__()
+        self.addCleanup(self._cleanup_logging_and_tmp)
+
+    def _cleanup_logging_and_tmp(self) -> None:
+        try:
+            self._logging_ctx.__exit__(None, None, None)
+        finally:
+            self._ext_log_tmp.cleanup()
 
     def tearDown(self) -> None:
-        _force_remove_tree(self.run_root)
-        after = _real_data_snapshot()
-        self.assertEqual(
-            self._data_before,
-            after,
-            "Los archivos reales de `data/` no deben crearse ni modificarse durante las pruebas N9.1.",
-        )
+        try:
+            self._cleanup_logging_and_tmp()
+        finally:
+            _force_remove_tree(self.run_root)
+            after = _real_data_snapshot()
+            self.assertEqual(
+                self._data_before,
+                after,
+                "Los archivos reales de `data/` y logs protegidos no deben modificarse durante las pruebas N9.1.",
+            )
 
     # ------------------------------------------------------------------
     # Helpers sintéticos aislados
@@ -839,9 +855,13 @@ class TestRuntimeReadinessN91(unittest.TestCase):
 
     def test_19_text_startup_subprocess_preserves_lazy_loading_no_voice_or_llm_imports(self) -> None:
         """19: Arranque real de consola TEXT en subproceso limpio NO carga voz, Whisper, CUDA, N6, N7 ni LLM."""
+        subproc_log = Path(self._ext_log_tmp.name) / "subproc_text_startup.log"
+        subproc_log.parent.mkdir(parents=True, exist_ok=True)
         probe_code = (
-            "import os, sys, json; "
+            "import logging, os, sys, json; "
             "from unittest.mock import patch; "
+            "from src.utils.logger import setup_logger; "
+            f"setup_logger('JARVIS', log_file={str(subproc_log)!r}, stream=None, replace_handlers=True, delay=False); "
             "import main; "
             "from src.brain.brain_manager import BrainManager; "
             "from src.brain.memory import ConversationMemory; "
@@ -856,7 +876,8 @@ class TestRuntimeReadinessN91(unittest.TestCase):
             "'src.brain.openai_client', 'src.brain.codex_client']; "
             "loaded = [m for m in heavy if m in sys.modules]; "
             "print(json.dumps({'loaded': loaded, 'n5': bm.runtime_readiness.n5.status.value, "
-            "'n8': bm.runtime_readiness.n8.status.value}))"
+            "'n8': bm.runtime_readiness.n8.status.value})); "
+            "logging.shutdown()"
         )
         env = dict(os.environ)
         env["JARVIS_ENV"] = "test"

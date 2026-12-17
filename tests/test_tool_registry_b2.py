@@ -62,6 +62,7 @@ from src.tools.tool_registry import (
     ToolRegistry,
     ToolRiskLevel,
 )
+from tests.logger_isolation import IsolatedLoggingContext, snapshot_protected_paths
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -461,6 +462,20 @@ class TestGoalPlannerB2(unittest.TestCase):
 class TestGoalSupervisorB2(unittest.TestCase):
     """Verifica ejecución supervisada, eliminación de rutas directas, N5 y `document_export`."""
 
+    def setUp(self) -> None:
+        self._b2_baseline = snapshot_protected_paths()
+        self._b2_tmp = tempfile.TemporaryDirectory(prefix="jarvis_b2_log_")
+        self._logging_ctx = IsolatedLoggingContext(Path(self._b2_tmp.name))
+        self._logging_ctx.__enter__()
+        self.addCleanup(self._cleanup_b2_isolation)
+
+    def _cleanup_b2_isolation(self) -> None:
+        try:
+            self._logging_ctx.__exit__(None, None, None)
+        finally:
+            self._b2_tmp.cleanup()
+            self.assertEqual(snapshot_protected_paths(), self._b2_baseline)
+
     def test_ast_confirms_zero_direct_skill_execute_calls_in_goal_supervisor(self) -> None:
         source = (REPO_ROOT / "src" / "brain" / "goal_supervisor.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
@@ -540,11 +555,12 @@ class TestGoalSupervisorB2(unittest.TestCase):
             cfg_file = cfg_dir / "settings.ini"
             cfg_file.write_text("[Display]\nFPS=60\n", encoding="utf-8")
 
+            isolated_audit = AuditLogger(log_file=tmp_path / "audit.jsonl")
             fe = FileEditorSkill(
                 authorized_roots=[cfg_dir],
                 backup_dir=tmp_path / "backups",
-                audit_logger=AuditLogger(log_file=tmp_path / "audit.jsonl"),
-                backup_manager=BackupManager(),
+                audit_logger=isolated_audit,
+                backup_manager=BackupManager(audit_logger=isolated_audit),
             )
             sm = _make_bound_skill_manager(overrides={"file_editor": fe})
             dummy_bm = MagicMock()

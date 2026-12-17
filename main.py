@@ -41,6 +41,7 @@ from src.runtime.approval import (
     ConsoleApprovalChannel,
     VoiceApprovalChannel,
 )
+from src.runtime.jarvis_runtime import JarvisRuntime
 from src.runtime.readiness import (
     N8InspectionStatus,
     RuntimeReadiness,
@@ -1389,24 +1390,28 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         lazy_init=True,
     )
 
-    startup_result = prepare_runtime_startup(
-        brain_manager,
-        input_mode=args.input_mode,
-    )
-
-    if args.input_mode == "VOICE":
-        run_voice_session(
-            brain_manager,
-            runtime_readiness=startup_result.readiness,
-        )
-    else:
-        run_console_session(
-            brain_manager,
-            enable_tts=(args.input_mode == "TTS"),
-            orchestrator=startup_result.orchestrator,
-            memory_engine=startup_result.memory_engine,
-            runtime_readiness=startup_result.readiness,
-        )
+    runtime = JarvisRuntime(brain_manager, input_mode=args.input_mode)
+    try:
+        startup_result = runtime.initialize(prepare_runtime_startup)
+        if args.input_mode == "VOICE":
+            run_voice_session(
+                brain_manager,
+                runtime_readiness=runtime.readiness,
+                approval_channel=runtime.require_approval_channel(),
+            )
+        else:
+            run_console_session(
+                brain_manager,
+                enable_tts=(args.input_mode == "TTS"),
+                orchestrator=startup_result.orchestrator,
+                memory_engine=startup_result.memory_engine,
+                runtime_readiness=runtime.readiness,
+                approval_channel=runtime.require_approval_channel(),
+            )
+    except KeyboardInterrupt:
+        logger.info("Interrupción solicitada; cerrando runtime de forma ordenada.")
+    finally:
+        runtime.shutdown()
 
 
 if __name__ == "__main__":

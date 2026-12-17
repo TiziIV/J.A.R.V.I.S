@@ -87,6 +87,7 @@ from src.tools.tool_registry import (
     ToolRegistry,
     ToolRiskLevel,
 )
+from tests.logger_isolation import IsolatedLoggingContext, snapshot_protected_paths
 
 
 REPO_ROOT: Path = Path(BASE_DIR).resolve()
@@ -105,13 +106,14 @@ def _fingerprint(path: Path) -> tuple[bool, Optional[int], Optional[str]]:
 
 
 def _data_snapshot() -> dict[str, Any]:
-    """Captura huella inmutable de los artefactos reales bajo `data/`."""
+    """Captura huella inmutable de los artefactos reales bajo `data/` y rutas protegidas."""
     return {
         "memory_store": _fingerprint(PROTECTED_MEMORY_STORE),
         "audit_log": _fingerprint(PROTECTED_AUDIT_LOG),
         "experiences_db": (REPO_ROOT / "data" / "experiences.db").exists(),
         "goals_dir": (REPO_ROOT / "data" / "goals").exists(),
         "transactions_dir": (REPO_ROOT / "data" / "transactions").exists(),
+        "protected_paths": snapshot_protected_paths(base_dir=REPO_ROOT),
     }
 
 
@@ -263,10 +265,16 @@ class _BaseB3IsolatedTestCase(unittest.TestCase):
         ISOLATED_SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
         self.run_root = (ISOLATED_SANDBOX_ROOT / f"b3_{uuid.uuid4().hex}").resolve()
         self.run_root.mkdir(parents=True, exist_ok=True)
+        self._logging_ctx = IsolatedLoggingContext(self.run_root / "logs")
+        self._logging_ctx.__enter__()
+        self.addCleanup(self._logging_ctx.__exit__, None, None, None)
 
     def tearDown(self) -> None:
-        _cleanup_dir(self.run_root)
-        self.assertEqual(self._before, _data_snapshot())
+        try:
+            self._logging_ctx.__exit__(None, None, None)
+        finally:
+            _cleanup_dir(self.run_root)
+            self.assertEqual(self._before, _data_snapshot())
 
 
 class TestB3AstAndArchitecture(_BaseB3IsolatedTestCase):

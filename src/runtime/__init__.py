@@ -57,6 +57,7 @@ from src.runtime.readiness import (
     resolve_runtime_n5_journal_dir,
     resolve_runtime_n8_db_path,
 )
+from src.runtime.jarvis_runtime import JarvisRuntime, RuntimeLifecycleError, RuntimeState
 
 __all__ = [
     "ApprovalChannel",
@@ -75,6 +76,9 @@ __all__ = [
     "N8ReadinessReport",
     "PROCESS_APPROVAL_SESSION_ID",
     "RuntimeReadiness",
+    "JarvisRuntime",
+    "RuntimeLifecycleError",
+    "RuntimeState",
     "StartupInspectionResult",
     "SubsystemReadiness",
     "UnavailableApprovalChannel",

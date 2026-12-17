@@ -92,6 +92,7 @@ from src.tools.tool_registry import (
     ToolRiskLevel,
     TrustBoundary,
 )
+from tests.logger_isolation import IsolatedLoggingContext, snapshot_protected_paths
 
 
 REPO_ROOT: Path = Path(BASE_DIR).resolve()
@@ -114,6 +115,7 @@ def _data_snapshot() -> dict[str, Any]:
         "experiences_db": (REPO_ROOT / "data" / "experiences.db").exists(),
         "goals_dir": (REPO_ROOT / "data" / "goals").exists(),
         "transactions_dir": (REPO_ROOT / "data" / "transactions").exists(),
+        "protected_paths": snapshot_protected_paths(base_dir=REPO_ROOT),
     }
 
 
@@ -207,10 +209,16 @@ class _BaseArgonRemediationTestCase(unittest.TestCase):
         self.db_path = self.run_root / "experiences.db"
         for folder in (self.workspace_dir, self.backup_dir, self.export_dir, self.goals_dir):
             folder.mkdir(parents=True, exist_ok=True)
+        self._logging_ctx = IsolatedLoggingContext(self.run_root / "logs")
+        self._logging_ctx.__enter__()
+        self.addCleanup(self._logging_ctx.__exit__, None, None, None)
 
     def tearDown(self) -> None:
-        _cleanup_dir(self.run_root)
-        self.assertEqual(self._before, _data_snapshot())
+        try:
+            self._logging_ctx.__exit__(None, None, None)
+        finally:
+            _cleanup_dir(self.run_root)
+            self.assertEqual(self._before, _data_snapshot())
 
     def _build_env(
         self,
