@@ -91,7 +91,13 @@ def setup_logger(
 
     # Evitamos duplicación de handlers si la función se invoca múltiples veces
     if not custom_logger.handlers:
-        target_log_path = LOG_FILE_PATH if log_file is None else os.path.abspath(os.fspath(log_file))
+        env_log_override = os.environ.get("JARVIS_LOG_FILE", "").strip()
+        if log_file is not None:
+            target_log_path = os.path.abspath(os.fspath(log_file))
+        elif env_log_override:
+            target_log_path = os.path.abspath(env_log_override)
+        else:
+            target_log_path = LOG_FILE_PATH
 
         # 1. FileHandler: escribe con codificación UTF-8 obligatoria para soportar tildes en Windows.
         file_handler = create_file_handler(

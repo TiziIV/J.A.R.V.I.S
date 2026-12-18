@@ -174,6 +174,8 @@ class TurnResult:
     skill_class: Optional[str] = None
     diagnostic_line: str = ""
     is_error: bool = False
+    coordination_result: Optional[Any] = None
+    dispatch_result: Optional[Any] = None
 
 
 class BrainManager:
@@ -199,6 +201,12 @@ class BrainManager:
         intent_router: Optional[IntentRouter] = None,
         allow_cloud_fallback: bool = BRAIN_ALLOW_CLOUD_FALLBACK,
         lazy_init: bool = True,
+        runtime: Optional[Any] = None,
+        nl_coordinator: Optional[Any] = None,
+        tool_dispatcher: Optional[Any] = None,
+        context_engine: Optional[Any] = None,
+        goal_engine: Optional[Any] = None,
+        approval_channel: Optional[Any] = None,
     ) -> None:
         # Validamos el modo inicial contra BRAIN_MODES; si es inválido, usamos AUTO de forma segura.
         self.config_warning: Optional[str] = None
@@ -253,6 +261,257 @@ class BrainManager:
         self._synced_engine_private_from_memory: bool = False
         # Instantánea inmutable de disponibilidad del runtime (N9.1 — RuntimeReadiness).
         self._runtime_readiness: Optional[Any] = None
+        # Integración gobernada N9.2 / Bloque 3 (JarvisRuntime, NaturalLanguageCoordinator y GovernedToolDispatcher).
+        self.approval_channel: Optional[Any] = approval_channel
+        self._runtime: Optional[Any] = None
+        self._nl_coordinator: Optional[Any] = nl_coordinator
+        self._nl_coordinator_auto: bool = False
+        self._nl_coordinator_bound_runtime: Optional[Any] = None
+        self._nl_coordinator_bound_mode: Optional[str] = None
+        self._tool_dispatcher: Optional[Any] = tool_dispatcher
+        self._tool_dispatcher_auto: bool = False
+        self._tool_dispatcher_bound_runtime: Optional[Any] = None
+        self._fallback_nl_router: Optional[IntentRouter] = None
+        self._default_ephemeral_context_engine: Optional[Any] = None
+        self._default_ephemeral_goal_engine: Optional[Any] = None
+        self._context_engine: Optional[Any] = context_engine
+        self._context_engine_provider: Optional[Callable[[], Any]] = None
+        self._goal_engine: Optional[Any] = goal_engine
+        self._goal_engine_provider: Optional[Callable[[], Any]] = None
+        self._memory_engine_provider: Optional[Callable[[], Any]] = None
+        self._external_is_private_mode_fn: Optional[Callable[[], bool]] = None
+        self._external_allow_history_fn: Optional[Callable[[], bool]] = None
+        if runtime is not None:
+            self.attach_runtime(runtime)
+
+    @property
+    def runtime(self) -> Optional[Any]:
+        """Devuelve la instancia activa de `JarvisRuntime` vinculada a este `BrainManager`."""
+        return self._runtime
+
+    def attach_runtime(self, runtime: Optional[Any]) -> None:
+        """Vincula `JarvisRuntime` como autoridad de ciclo de vida y sesión, re-sincronizando componentes NL."""
+        previous = self._runtime
+        self._runtime = runtime
+        if runtime is not previous:
+            self._default_ephemeral_goal_engine = None
+            if self._nl_coordinator_auto:
+                self._nl_coordinator = None
+                self._nl_coordinator_bound_runtime = None
+            if self._tool_dispatcher_auto:
+                self._tool_dispatcher = None
+                self._tool_dispatcher_bound_runtime = None
+
+    def detach_runtime(self, runtime: Optional[Any] = None) -> None:
+        """Desvincula `JarvisRuntime` al cerrar una sesión acotada si coincide con la instancia activa."""
+        if runtime is not None and self._runtime is not runtime:
+            return
+        self._runtime = None
+        self._default_ephemeral_goal_engine = None
+        if self._nl_coordinator_auto:
+            self._nl_coordinator = None
+            self._nl_coordinator_bound_runtime = None
+        if self._tool_dispatcher_auto:
+            self._tool_dispatcher = None
+            self._tool_dispatcher_bound_runtime = None
+
+    def configure_nl_subsystems(
+        self,
+        *,
+        context_engine: Optional[Any] = None,
+        context_engine_provider: Optional[Callable[[], Any]] = None,
+        goal_engine: Optional[Any] = None,
+        goal_engine_provider: Optional[Callable[[], Any]] = None,
+        memory_engine_provider: Optional[Callable[[], Any]] = None,
+        is_private_mode_fn: Optional[Callable[[], bool]] = None,
+        allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Configura proveedores diferidos de N6, N7 y N8 sin importar módulos pesados en el arranque."""
+        if context_engine is not None:
+            self._context_engine = context_engine
+        if context_engine_provider is not None:
+            self._context_engine_provider = context_engine_provider
+        if goal_engine is not None:
+            self._goal_engine = goal_engine
+        if goal_engine_provider is not None:
+            self._goal_engine_provider = goal_engine_provider
+        if memory_engine_provider is not None:
+            self._memory_engine_provider = memory_engine_provider
+        if is_private_mode_fn is not None:
+            self._external_is_private_mode_fn = is_private_mode_fn
+        if allow_history_in_private_fn is not None:
+            self._external_allow_history_fn = allow_history_in_private_fn
+        if self._nl_coordinator_auto:
+            self._nl_coordinator = None
+
+    def clear_nl_subsystems(self) -> None:
+        """Limpia proveedores diferidos de sesión al finalizar una consola o sesión de voz."""
+        self._context_engine_provider = None
+        self._goal_engine_provider = None
+        self._memory_engine_provider = None
+        self._external_is_private_mode_fn = None
+        self._external_allow_history_fn = None
+        if self._nl_coordinator is not None and hasattr(self._nl_coordinator, "clear_pending_clarification"):
+            try:
+                self._nl_coordinator.clear_pending_clarification()
+            except Exception:
+                pass
+        if self._nl_coordinator_auto:
+            self._nl_coordinator = None
+
+    def _has_nl_context_or_goal_configured(self) -> bool:
+        return bool(
+            self._context_engine is not None
+            or self._context_engine_provider is not None
+            or self._goal_engine is not None
+            or self._goal_engine_provider is not None
+        )
+
+    def _is_nl_private_mode_active(self) -> bool:
+        if self._external_is_private_mode_fn is not None:
+            try:
+                if bool(self._external_is_private_mode_fn()):
+                    return True
+            except Exception:
+                return True
+        priv_active, _ = self._effective_privacy_flags()
+        return priv_active
+
+    def _allow_nl_history_in_private(self) -> bool:
+        if self._external_allow_history_fn is not None:
+            try:
+                if not bool(self._external_allow_history_fn()):
+                    return False
+            except Exception:
+                return False
+        _, allow_hist = self._effective_privacy_flags()
+        return allow_hist
+
+    def _resolve_nl_context_engine(self) -> Optional[Any]:
+        if self._context_engine_provider is not None:
+            return self._context_engine_provider()
+        if self._context_engine is not None:
+            return self._context_engine
+        if self._runtime is not None:
+            if self._default_ephemeral_context_engine is None:
+                from src.context.engine import ContextAwarenessEngine
+
+                self._default_ephemeral_context_engine = ContextAwarenessEngine()
+            return self._default_ephemeral_context_engine
+        return None
+
+    def _resolve_nl_goal_engine(self) -> Optional[Any]:
+        if self._goal_engine_provider is not None:
+            return self._goal_engine_provider()
+        if self._goal_engine is not None:
+            return self._goal_engine
+        if self._runtime is not None:
+            if self._default_ephemeral_goal_engine is None:
+                from src.brain.goal_engine import GoalEngine
+                from src.brain.goal_persistence import EphemeralGoalStore
+
+                ch = None
+                try:
+                    if getattr(self._runtime, "is_operational", False):
+                        ch = self._runtime.require_approval_channel()
+                except Exception:
+                    ch = None
+                self._default_ephemeral_goal_engine = GoalEngine(
+                    skill_manager=self.skill_manager,
+                    brain_manager=self,
+                    goal_store=EphemeralGoalStore(),
+                    memory_engine=self._resolve_nl_memory_engine(),
+                    approval_channel=ch,
+                    is_private_mode_fn=self._is_nl_private_mode_active,
+                    allow_history_in_private_fn=self._allow_nl_history_in_private,
+                    mutable_allowed_fn=self._check_mutable_allowed,
+                    use_ai=False,
+                )
+            return self._default_ephemeral_goal_engine
+        return None
+
+    def _resolve_nl_memory_engine(self) -> Optional[Any]:
+        if self._is_n8_blocked_by_readiness():
+            return None
+        if self._memory_engine_provider is not None:
+            return self._memory_engine_provider()
+        return self.memory_engine
+
+    def _get_or_create_nl_intent_router(self) -> IntentRouter:
+        router = self.intent_router
+        if router is not None:
+            return router
+        if self._fallback_nl_router is None:
+            self._fallback_nl_router = IntentRouter(
+                llm=self._ollama,  # type: ignore[arg-type]
+                tools=[],
+                memory=self.memory,
+                fallback_llm=self._gemini,
+            )
+        return self._fallback_nl_router
+
+    def _resolve_nl_input_mode(self, *, voice_mode: bool = False) -> str:
+        if self._runtime is not None:
+            rt_mode = str(getattr(self._runtime, "input_mode", "TEXT") or "TEXT").strip().upper()
+            if rt_mode in {"TEXT", "TTS", "VOICE"}:
+                return rt_mode
+        return "VOICE" if voice_mode else "TEXT"
+
+    def _get_or_create_nl_coordinator(self, *, voice_mode: bool = False) -> Any:
+        desired_mode = self._resolve_nl_input_mode(voice_mode=voice_mode)
+        if (
+            self._nl_coordinator is not None
+            and not self._nl_coordinator_auto
+        ):
+            return self._nl_coordinator
+
+        if (
+            self._nl_coordinator is None
+            or self._nl_coordinator_bound_runtime is not self._runtime
+            or self._nl_coordinator_bound_mode != desired_mode
+        ):
+            from src.runtime.nl_coordinator import NaturalLanguageCoordinator
+
+            self._nl_coordinator = NaturalLanguageCoordinator(
+                intent_router_provider=self._get_or_create_nl_intent_router,
+                skill_manager=self.skill_manager,
+                context_engine_provider=self._resolve_nl_context_engine,
+                memory_engine_provider=self._resolve_nl_memory_engine,
+                goal_engine_provider=self._resolve_nl_goal_engine,
+                runtime=self._runtime,
+                readiness_provider=lambda: self._runtime_readiness,
+                is_private_mode_fn=self._is_nl_private_mode_active,
+                allow_history_in_private_fn=self._allow_nl_history_in_private,
+                input_mode=desired_mode,
+            )
+            self._nl_coordinator_auto = True
+            self._nl_coordinator_bound_runtime = self._runtime
+            self._nl_coordinator_bound_mode = desired_mode
+            if self._tool_dispatcher_auto and self._tool_dispatcher is not None:
+                self._tool_dispatcher._coordinator = self._nl_coordinator
+        return self._nl_coordinator
+
+    @property
+    def nl_coordinator(self) -> Any:
+        """Expone el `NaturalLanguageCoordinator` declarativo asociado al gestor."""
+        return self._get_or_create_nl_coordinator(voice_mode=False)
+
+    @property
+    def tool_dispatcher(self) -> Any:
+        """Expone el `GovernedToolDispatcher` vinculado al `JarvisRuntime` activo."""
+        if self._tool_dispatcher is not None and not self._tool_dispatcher_auto:
+            return self._tool_dispatcher
+        if self._tool_dispatcher is None or self._tool_dispatcher_bound_runtime is not self._runtime:
+            from src.runtime.tool_dispatcher import GovernedToolDispatcher
+
+            self._tool_dispatcher = GovernedToolDispatcher(
+                runtime=self._runtime,
+                skill_manager_provider=lambda: self.skill_manager,
+                coordinator=self._nl_coordinator,
+            )
+            self._tool_dispatcher_auto = True
+            self._tool_dispatcher_bound_runtime = self._runtime
+        return self._tool_dispatcher
 
     @property
     def runtime_readiness(self) -> Optional[Any]:
@@ -1322,6 +1581,479 @@ class BrainManager:
         """Genera la etiqueta de diagnóstico para habilidades locales `[Skill Local: <Clase>]`."""
         return f"[Skill Local: {skill_class}]"
 
+    def _record_skill_turn_in_memory(
+        self,
+        *,
+        raw_input: str,
+        reply_text: str,
+        tool_name: str,
+        untrusted_envelope: Optional[dict[str, Any]],
+        is_error: bool,
+    ) -> None:
+        """Registra una interacción de herramienta local respetando la frontera estructural F-05."""
+        if self.memory is None:
+            return
+        self.memory.add_message("user", raw_input)
+        if not reply_text:
+            return
+        is_untrusted = (not is_error) and ((tool_name == "web_extraction") or (untrusted_envelope is not None))
+        if is_untrusted:
+            if hasattr(self.memory, "add_external_reference"):
+                self.memory.add_external_reference(
+                    reply_text,
+                    tool_name=tool_name or "web_extraction",
+                    envelope=untrusted_envelope,
+                )
+        else:
+            self.memory.add_message("assistant", reply_text)
+
+    def _execute_standalone_readonly_dispatch(
+        self,
+        *,
+        raw_input: str,
+        coord_res: Any,
+        voice_mode: bool,
+        sfx: Optional[Any],
+    ) -> TurnResult:
+        """
+        Despacho acotado exclusivamente para instancias standalone de `BrainManager` (sin `JarvisRuntime`)
+        en pruebas unitarias aisladas:
+        - Revalida `ToolRegistry`, identidad positiva, esquema y `RuntimeReadiness`.
+        - Bloquea en modo fail-closed cualquier herramienta mutable, que exija confirmación humana
+          (`requires_approval=True`) o que se solicite en modo voz sin runtime gobernado.
+        """
+        from src.runtime.readiness import (
+            _INVALID_TOOL_REGISTRY_SENTINEL,
+            is_mutable_skill_call,
+            resolve_effective_tool_registry,
+        )
+        from src.runtime.tool_dispatcher import _skill_output_indicates_failure
+        from src.tools.tool_registry import (
+            ExecutionChannel,
+            MutabilityScope,
+            ToolRegistry,
+            ToolRiskLevel,
+        )
+
+        proposal = coord_res.prepared_dispatch
+        tool_name = str(getattr(proposal, "tool_id", "") or "")
+        skill_class = str(getattr(proposal, "skill_class_name", "") or "LocalSkill")
+        diag = self.format_skill_diagnostic(skill_class)
+
+        if self.skill_manager is None:
+            msg = "Ejecución bloqueada (fail-closed): SkillManager no disponible."
+            return TurnResult(
+                response=msg,
+                global_mode=self.global_mode,
+                effective_mode=self.effective_mode,
+                final_provider="Skill Local",
+                effective_model=None,
+                selection_source="RUNTIME_READINESS_BLOCK",
+                selection_reason="SkillManager ausente.",
+                skill_name=tool_name,
+                skill_class=skill_class,
+                diagnostic_line=diag,
+                is_error=True,
+                coordination_result=coord_res,
+            )
+
+        eff_reg = resolve_effective_tool_registry(self.skill_manager)
+        if eff_reg is _INVALID_TOOL_REGISTRY_SENTINEL or (
+            eff_reg is not None and not isinstance(eff_reg, ToolRegistry)
+        ):
+            blocked_msg = (
+                f"Ejecución local de '{tool_name}' bloqueada (fail-closed): "
+                "el ToolRegistry asociado a SkillManager es inválido."
+            )
+            self._record_skill_turn_in_memory(
+                raw_input=raw_input,
+                reply_text=blocked_msg,
+                tool_name=tool_name,
+                untrusted_envelope=None,
+                is_error=True,
+            )
+            return TurnResult(
+                response=blocked_msg,
+                global_mode=self.global_mode,
+                effective_mode=self.effective_mode,
+                final_provider="Skill Local",
+                effective_model=None,
+                selection_source="RUNTIME_READINESS_BLOCK",
+                selection_reason="Bloqueo fail-closed por ToolRegistry inválido en SkillManager.",
+                skill_name=tool_name,
+                skill_class=skill_class,
+                diagnostic_line=diag,
+                is_error=True,
+                coordination_result=coord_res,
+            )
+
+        registry = eff_reg if isinstance(eff_reg, ToolRegistry) else ToolRegistry.default_core_registry()
+        defn = registry.get(tool_name)
+        skills_map = getattr(self.skill_manager, "skills", None)
+        skill_inst = skills_map.get(tool_name) if isinstance(skills_map, Mapping) else None
+        if defn is None or skill_inst is None or not registry.verify_instance_identity(defn.tool_id, skill_inst):
+            blocked_msg = (
+                f"Ejecución bloqueada (fail-closed): la identidad de '{tool_name}' "
+                "no coincide con el contrato de ToolRegistry."
+            )
+            self._record_skill_turn_in_memory(
+                raw_input=raw_input,
+                reply_text=blocked_msg,
+                tool_name=tool_name,
+                untrusted_envelope=None,
+                is_error=True,
+            )
+            return TurnResult(
+                response=blocked_msg,
+                global_mode=self.global_mode,
+                effective_mode=self.effective_mode,
+                final_provider="Skill Local",
+                effective_model=None,
+                selection_source="RUNTIME_READINESS_BLOCK",
+                selection_reason="Identidad de instancia no verificada contra ToolRegistry.",
+                skill_name=tool_name,
+                skill_class=skill_class,
+                diagnostic_line=diag,
+                is_error=True,
+                coordination_result=coord_res,
+            )
+
+        validation = registry.validate_call(
+            defn.tool_id,
+            dict(getattr(proposal, "parameters", {}) or {}),
+            channel=ExecutionChannel.DIRECT_SKILL,
+            strict_unknown_keys=True,
+            skill_instance=skill_inst,
+        )
+        if not validation.is_valid or validation.requires_chain_orchestrator:
+            err_msg = "; ".join(validation.errors) or "requiere canal transaccional N5"
+            return TurnResult(
+                response=f"Parámetros rechazados por ToolRegistry para '{defn.tool_id}': {err_msg}",
+                global_mode=self.global_mode,
+                effective_mode=self.effective_mode,
+                final_provider="Skill Local",
+                effective_model=None,
+                selection_source="DISPATCH_SECURITY_BLOCK",
+                selection_reason="Validación de argumentos fallida en ToolRegistry.",
+                skill_name=defn.tool_id,
+                skill_class=defn.skill_class_name,
+                diagnostic_line=diag,
+                is_error=True,
+                coordination_result=coord_res,
+            )
+
+        canonical_mutable = bool(
+            is_mutable_skill_call(defn.tool_id, validation.normalized_params, skill_inst, registry=registry)
+        )
+        canonical_req_approval = bool(
+            defn.requires_approval_by_default
+            or validation.effective_risk == ToolRiskLevel.SENSITIVE_OPERATION
+            or validation.effective_mutability != MutabilityScope.NONE
+            or canonical_mutable
+        )
+        mutable_ok, block_reason = self._check_mutable_allowed()
+        if canonical_mutable and not mutable_ok:
+            blocked_msg = (
+                block_reason
+                or f"Operación mutable '{defn.tool_id}' bloqueada porque N5 está en estado BLOCKED."
+            )
+            self._record_skill_turn_in_memory(
+                raw_input=raw_input,
+                reply_text=blocked_msg,
+                tool_name=defn.tool_id,
+                untrusted_envelope=None,
+                is_error=True,
+            )
+            return TurnResult(
+                response=blocked_msg,
+                global_mode=self.global_mode,
+                effective_mode=self.effective_mode,
+                final_provider="Skill Local",
+                effective_model=None,
+                selection_source="RUNTIME_READINESS_BLOCK",
+                selection_reason="Bloqueo fail-closed de skill mutable por N5 BLOCKED.",
+                skill_name=defn.tool_id,
+                skill_class=defn.skill_class_name,
+                diagnostic_line=diag,
+                is_error=True,
+                coordination_result=coord_res,
+            )
+
+        if canonical_req_approval or canonical_mutable or bool(getattr(proposal, "requires_approval", False)):
+            blocked_msg = (
+                f"Operación '{defn.tool_id}' bloqueada (fail-closed): requiere confirmación humana "
+                "mediante JarvisRuntime y un ApprovalChannel interactivo activo."
+            )
+            return TurnResult(
+                response=blocked_msg,
+                global_mode=self.global_mode,
+                effective_mode=self.effective_mode,
+                final_provider="Skill Local",
+                effective_model=None,
+                selection_source="APPROVAL_BLOCKED",
+                selection_reason="Intento de ejecutar herramienta con aprobación obligatoria sin JarvisRuntime.",
+                skill_name=defn.tool_id,
+                skill_class=defn.skill_class_name,
+                diagnostic_line=diag,
+                is_error=True,
+                coordination_result=coord_res,
+            )
+
+        if sfx is not None and hasattr(sfx, "confirm"):
+            try:
+                sfx.confirm()
+            except Exception:
+                pass
+        if hasattr(self.skill_manager, "execute_skill_with_envelope"):
+            reply_text, untrusted_envelope = self.skill_manager.execute_skill_with_envelope(
+                defn.tool_id,
+                **validation.normalized_params,
+            )
+        else:
+            reply_text = self.skill_manager.execute_skill(defn.tool_id, **validation.normalized_params)
+            untrusted_envelope = None
+
+        exec_failed = _skill_output_indicates_failure(reply_text)
+        self.final_provider = "Skill Local"
+        self.selection_source = "LOCAL_SKILL"
+        self.selection_reason = f"Habilidad local de solo lectura verificada ({defn.skill_class_name})."
+        self._record_skill_turn_in_memory(
+            raw_input=raw_input,
+            reply_text=reply_text,
+            tool_name=defn.tool_id,
+            untrusted_envelope=untrusted_envelope,
+            is_error=exec_failed,
+        )
+        return TurnResult(
+            response=reply_text,
+            global_mode=self.global_mode,
+            effective_mode=self.effective_mode,
+            final_provider="Skill Local",
+            effective_model=None,
+            selection_source="LOCAL_SKILL",
+            selection_reason=self.selection_reason,
+            skill_name=defn.tool_id,
+            skill_class=defn.skill_class_name,
+            diagnostic_line=self.format_skill_diagnostic(defn.skill_class_name),
+            is_error=exec_failed,
+            coordination_result=coord_res,
+        )
+
+    def _map_non_conversational_coordination_result(
+        self,
+        *,
+        raw_input: str,
+        coord_res: Any,
+        voice_mode: bool,
+        sfx: Optional[Any],
+    ) -> TurnResult:
+        """Traduce un `CoordinationResult` no conversacional en `TurnResult`, aplicando despacho gobernado cuando aplica."""
+        from src.runtime.nl_coordinator import CoordinationRouteKind, CoordinationStatus
+
+        # 1) Acción directa con propuesta declarativa preparada (`INTERPRETED` o `APPROVAL_PENDING`).
+        if (
+            coord_res.intent_kind == CoordinationRouteKind.DIRECT_ACTION
+            and coord_res.prepared_dispatch is not None
+            and coord_res.status in {CoordinationStatus.INTERPRETED, CoordinationStatus.APPROVAL_PENDING}
+        ):
+            if self._runtime is not None or self._tool_dispatcher is not None:
+                disp_res = self.tool_dispatcher.dispatch(coord_res.prepared_dispatch, sfx=sfx)
+                self.final_provider = "Skill Local"
+                self.selection_source = disp_res.selection_source
+                self.selection_reason = (
+                    disp_res.reason
+                    or f"Despacho gobernado de herramienta ({disp_res.skill_class_name or disp_res.tool_id})."
+                )
+                if disp_res.executed:
+                    self._record_skill_turn_in_memory(
+                        raw_input=raw_input,
+                        reply_text=disp_res.response_text,
+                        tool_name=disp_res.tool_id,
+                        untrusted_envelope=disp_res.untrusted_envelope,
+                        is_error=disp_res.is_error,
+                    )
+                diag = self.format_skill_diagnostic(disp_res.skill_class_name or "LocalSkill")
+                return TurnResult(
+                    response=disp_res.response_text,
+                    global_mode=self.global_mode,
+                    effective_mode=self.effective_mode,
+                    final_provider="Skill Local",
+                    effective_model=None,
+                    selection_source=disp_res.selection_source,
+                    selection_reason=self.selection_reason,
+                    skill_name=disp_res.tool_id or None,
+                    skill_class=disp_res.skill_class_name or None,
+                    diagnostic_line=diag,
+                    is_error=disp_res.is_error,
+                    coordination_result=coord_res,
+                    dispatch_result=disp_res,
+                )
+
+            return self._execute_standalone_readonly_dispatch(
+                raw_input=raw_input,
+                coord_res=coord_res,
+                voice_mode=voice_mode,
+                sfx=sfx,
+            )
+
+        # 2) Consultas completadas en solo lectura (N7 estado actual / N8 memoria consultiva).
+        if coord_res.status == CoordinationStatus.COMPLETED:
+            if coord_res.intent_kind == CoordinationRouteKind.CONTEXT_QUERY_N7:
+                prov = "ContextEngine N7"
+                src = "NL_CONTEXT_N7"
+                diag = "[Contexto N7: Solo lectura]"
+                reason = "Consulta determinista de estado actual N7."
+            else:
+                prov = "MemoryEngine N8"
+                src = "NL_MEMORY_N8"
+                diag = "[Memoria N8: Consultiva no confiable]"
+                reason = "Consulta histórica consultiva N8."
+            self.final_provider = prov
+            self.selection_source = src
+            self.selection_reason = reason
+            return TurnResult(
+                response=coord_res.response_text,
+                global_mode=self.global_mode,
+                effective_mode=self.effective_mode,
+                final_provider=prov,
+                effective_model=None,
+                selection_source=src,
+                selection_reason=reason,
+                diagnostic_line=diag,
+                is_error=False,
+                coordination_result=coord_res,
+            )
+
+        # 3) Solicitudes que requieren aclaración previa (`NEEDS_CLARIFICATION`).
+        if coord_res.status == CoordinationStatus.NEEDS_CLARIFICATION:
+            if coord_res.reason == "direct_skill_clarify":
+                det = coord_res.deterministic_intent
+                raw_call = (det.tool_call if det is not None else None) or {}
+                skill_cls = str(raw_call.get("skill_class") or "LocalSkill")
+                diag = self.format_skill_diagnostic(skill_cls)
+                self.final_provider = "Skill Local"
+                self.selection_source = "LOCAL_SKILL"
+                self.selection_reason = f"Aclaración requerida para habilidad local ({skill_cls})."
+                if self.memory is not None:
+                    self.memory.add_message("user", raw_input)
+                    if coord_res.response_text:
+                        self.memory.add_message("assistant", coord_res.response_text)
+                return TurnResult(
+                    response=coord_res.response_text,
+                    global_mode=self.global_mode,
+                    effective_mode=self.effective_mode,
+                    final_provider="Skill Local",
+                    effective_model=None,
+                    selection_source="LOCAL_SKILL",
+                    selection_reason=self.selection_reason,
+                    skill_class=skill_cls,
+                    diagnostic_line=diag,
+                    is_error=False,
+                    coordination_result=coord_res,
+                )
+
+            self.final_provider = "NLCoordinator"
+            self.selection_source = "NL_CLARIFICATION"
+            self.selection_reason = str(coord_res.reason or "Solicitud ambigua; requiere aclaración.")
+            return TurnResult(
+                response=coord_res.response_text,
+                global_mode=self.global_mode,
+                effective_mode=self.effective_mode,
+                final_provider="NLCoordinator",
+                effective_model=None,
+                selection_source="NL_CLARIFICATION",
+                selection_reason=self.selection_reason,
+                diagnostic_line="[Coordinador NL: Aclaración requerida]",
+                is_error=False,
+                coordination_result=coord_res,
+            )
+
+        # 4) Plan N6 preparado como propuesta sin ejecutar (`PLAN_READY`).
+        if coord_res.status == CoordinationStatus.PLAN_READY:
+            self.final_provider = "GoalEngine N6"
+            self.selection_source = "NL_GOAL_PLAN_N6"
+            self.selection_reason = f"Plan N6 preparado sin ejecución (plan_id={coord_res.plan_id})."
+            return TurnResult(
+                response=coord_res.response_text,
+                global_mode=self.global_mode,
+                effective_mode=self.effective_mode,
+                final_provider="GoalEngine N6",
+                effective_model=None,
+                selection_source="NL_GOAL_PLAN_N6",
+                selection_reason=self.selection_reason,
+                diagnostic_line="[Plan N6: Propuesta sin ejecutar]",
+                is_error=False,
+                coordination_result=coord_res,
+            )
+
+        # 5) Estados de rechazo, limitación no soportada o fallo controlado (`REJECTED`, `UNSUPPORTED`, `FAILED`).
+        reason_str = str(coord_res.reason or "")
+        det = coord_res.deterministic_intent
+        raw_call = (det.tool_call if det is not None and isinstance(det.tool_call, Mapping) else None) or {}
+        tool_name_hint = str(raw_call.get("tool_name") or "") or None
+        skill_cls_hint = str(raw_call.get("skill_class") or "") or None
+
+        if (
+            coord_res.intent_kind == CoordinationRouteKind.POLICY_REJECTION
+            or reason_str.startswith(("policy_violation", "goal_policy_violation"))
+            or reason_str == "unauthorized_intent_router_grant_detected"
+        ):
+            src = "POLICY_REJECTION"
+            prov = "NLCoordinator"
+            diag = "[Seguridad: Solicitud rechazada]"
+        elif (
+            reason_str.startswith(
+                ("invalid_tool_registry", "unverified_skill_identity", "readiness_", "n5_readiness_blocked")
+            )
+            or "Operaciones mutables bloqueadas" in reason_str
+            or "BLOCKED" in reason_str
+        ):
+            src = "RUNTIME_READINESS_BLOCK"
+            prov = "Skill Local" if coord_res.intent_kind == CoordinationRouteKind.DIRECT_ACTION else "NLCoordinator"
+            diag = (
+                self.format_skill_diagnostic(skill_cls_hint or "LocalSkill")
+                if coord_res.intent_kind == CoordinationRouteKind.DIRECT_ACTION
+                else "[RuntimeReadiness: Bloqueado]"
+            )
+        elif reason_str.startswith("runtime_session_unavailable"):
+            src = "RUNTIME_LIFECYCLE_BLOCK"
+            prov = "NLCoordinator"
+            diag = "[Runtime: Sesión no disponible]"
+        elif reason_str.startswith("approval_channel_unavailable"):
+            src = "APPROVAL_BLOCKED"
+            prov = "Skill Local" if coord_res.intent_kind == CoordinationRouteKind.DIRECT_ACTION else "NLCoordinator"
+            diag = "[Aprobación: Canal bloqueado]"
+        elif coord_res.status == CoordinationStatus.UNSUPPORTED:
+            src = "NL_UNSUPPORTED"
+            prov = "NLCoordinator"
+            diag = "[Coordinador NL: Capacidad no soportada]"
+        elif coord_res.status == CoordinationStatus.REJECTED:
+            src = "DISPATCH_SECURITY_BLOCK"
+            prov = "Skill Local" if coord_res.intent_kind == CoordinationRouteKind.DIRECT_ACTION else "NLCoordinator"
+            diag = "[Seguridad: Propuesta rechazada]"
+        else:
+            src = "NL_FAILED"
+            prov = "NLCoordinator"
+            diag = "[Coordinador NL: Fallo controlado]"
+
+        self.final_provider = prov
+        self.selection_source = src
+        self.selection_reason = reason_str or f"Estado de coordinación: {coord_res.status.value}"
+        return TurnResult(
+            response=coord_res.response_text,
+            global_mode=self.global_mode,
+            effective_mode=self.effective_mode,
+            final_provider=prov,
+            effective_model=None,
+            selection_source=src,
+            selection_reason=self.selection_reason,
+            skill_name=tool_name_hint,
+            skill_class=skill_cls_hint,
+            diagnostic_line=diag,
+            is_error=True,
+            coordination_result=coord_res,
+        )
+
     def process_turn(
         self,
         user_text: str,
@@ -1333,13 +2065,15 @@ class BrainManager:
         Procesa un turno completo respetando el orden estricto de prioridades:
         1. Respuesta pendiente al selector de motor (si `awaiting_mode_choice` está activo)
            o comando explícito para cambiar/consultar el modo.
-        2. Detección y ejecución prioritaria de habilidades locales de Windows (sin llamadas cloud).
+        2. Compuerta de ciclo de vida de `JarvisRuntime` y coordinación declarativa mediante
+           `NaturalLanguageCoordinator` + despacho gobernado en `GovernedToolDispatcher`.
         3. Planificación del motor (One-Shot > Modo Global > Deliberación AUTO).
-        4. Consulta al motor de IA con política centralizada de fallbacks y registro en memoria.
+        4. Consulta única al motor de IA con política centralizada de fallbacks y registro en memoria.
         """
         self.fallback_info = None
         self.final_provider = None
         self.effective_model = None
+        turn_coord_result: Optional[Any] = None
 
         raw_input = (user_text or "").strip()
         if not raw_input:
@@ -1351,6 +2085,28 @@ class BrainManager:
                 effective_model=None,
                 selection_source="EMPTY",
                 selection_reason="Entrada vacía.",
+            )
+
+        # Compuerta fail-closed de ciclo de vida cuando existe un JarvisRuntime vinculado:
+        # si el runtime aún está en NEW/INITIALIZING, falló (FAILED) o ya fue detenido (STOPPING/STOPPED),
+        # ninguna instrucción puede ejecutar skills ni despachar modelos.
+        if self._runtime is not None and not bool(getattr(self._runtime, "is_operational", False)):
+            rt_state = getattr(getattr(self._runtime, "state", None), "value", str(getattr(self._runtime, "state", "INVALID")))
+            self.selection_source = "RUNTIME_LIFECYCLE_BLOCK"
+            self.selection_reason = f"JarvisRuntime no operativo (estado={rt_state})."
+            return TurnResult(
+                response=(
+                    f"Ejecución bloqueada (fail-closed): JarvisRuntime no se encuentra en estado operativo "
+                    f"(estado actual: {rt_state})."
+                ),
+                global_mode=self.global_mode,
+                effective_mode=self.global_mode,
+                final_provider=None,
+                effective_model=None,
+                selection_source="RUNTIME_LIFECYCLE_BLOCK",
+                selection_reason=self.selection_reason,
+                diagnostic_line="[Runtime: Bloqueado]",
+                is_error=True,
             )
 
         # Sincronización estricta y reversible del estado privado hacia skills y motor N8 (F-05).
@@ -1400,6 +2156,11 @@ class BrainManager:
         if any(trigger in norm_input for trigger in clear_memory_triggers):
             if self.memory is not None:
                 self.memory.clear()
+            if self._nl_coordinator is not None and hasattr(self._nl_coordinator, "clear_pending_clarification"):
+                try:
+                    self._nl_coordinator.clear_pending_clarification()
+                except Exception:
+                    pass
             if sfx is not None and hasattr(sfx, "confirm"):
                 try:
                     sfx.confirm()
@@ -1415,121 +2176,67 @@ class BrainManager:
                 selection_reason="Reinicio explícito de memoria conversacional.",
             )
 
-        # 2. Detección y ejecución prioritaria de habilidades locales de Windows (antes de llamar al LLM)
-        router = self.intent_router
-        if router is not None and self.skill_manager is not None:
-            local_decision = router.detect_local_skill(raw_input)
-            if local_decision is not None:
-                action = local_decision.get("action")
-                skill_class = str(local_decision.get("skill_class") or "LocalSkill")
-                diag = self.format_skill_diagnostic(skill_class)
-                self.final_provider = "Skill Local"
-                self.selection_source = "LOCAL_SKILL"
-                self.selection_reason = f"Habilidad local prioritaria ({skill_class})."
+        # 2. Coordinación determinista de lenguaje natural (N9.2) y despacho gobernado de herramientas
+        rejected_pol, _ = IntentRouter.detect_policy_rejection(raw_input)
+        one_shot_mode, _ = self.extract_one_shot_override(raw_input)
+        is_explicit_coding_or_oneshot = (one_shot_mode is not None) or (self.global_mode == "CODEX")
+        has_local_skill_match = bool(
+            self.skill_manager is not None
+            and self.intent_router is not None
+            and self.intent_router.detect_local_skill(raw_input) is not None
+        )
+        nl_pipeline_enabled = bool(
+            rejected_pol
+            or self._runtime is not None
+            or self._nl_coordinator is not None
+            or self._tool_dispatcher is not None
+            or self.skill_manager is not None
+            or self._has_nl_context_or_goal_configured()
+        )
 
-                if self.memory is not None:
-                    self.memory.add_message("user", raw_input)
+        if nl_pipeline_enabled and (not is_explicit_coding_or_oneshot or rejected_pol or has_local_skill_match):
+            from src.brain.intent_router import DeterministicIntentCategory
 
-                if action == "clarify":
-                    reply_text = str(local_decision.get("response") or "Por favor especifique los detalles, señor.")
-                    untrusted_envelope = None
-                    is_untrusted_skill = False
-                else:
-                    tool_name = str(local_decision.get("tool_name") or "")
-                    params = local_decision.get("parameters") or {}
-                    from src.runtime.readiness import (
-                        is_mutable_skill_call,
-                        resolve_effective_tool_registry,
+            coord = self._get_or_create_nl_coordinator(voice_mode=voice_mode)
+            if bool(getattr(coord, "has_pending_goal_clarification", False)):
+                if norm_input in {"cancelar", "cancela", "olvidalo", "no importa", "abortar"}:
+                    coord.clear_pending_clarification()
+                    self.final_provider = "NLCoordinator"
+                    self.selection_source = "NL_CLARIFICATION"
+                    self.selection_reason = "Aclaración pendiente cancelada por el usuario."
+                    return TurnResult(
+                        response="Entendido, señor. He cancelado la solicitud pendiente de aclaración.",
+                        global_mode=self.global_mode,
+                        effective_mode=self.effective_mode,
+                        final_provider="NLCoordinator",
+                        effective_model=None,
+                        selection_source="NL_CLARIFICATION",
+                        selection_reason=self.selection_reason,
+                        diagnostic_line="[Coordinador NL: Aclaración cancelada]",
+                        is_error=False,
                     )
-                    from src.tools.tool_registry import ToolRegistry
+                det_probe = self._get_or_create_nl_intent_router().classify_intent_deterministically(raw_input)
+                if det_probe.category in {
+                    DeterministicIntentCategory.REJECT_POLICY,
+                    DeterministicIntentCategory.DIRECT_SKILL,
+                    DeterministicIntentCategory.QUERY_N7_STATE,
+                    DeterministicIntentCategory.QUERY_N8_HISTORY,
+                    DeterministicIntentCategory.UNSUPPORTED,
+                }:
+                    coord.clear_pending_clarification()
+                    coord_res = coord.coordinate(raw_input)
+                else:
+                    coord_res = coord.clarify_pending_goal(raw_input)
+            else:
+                coord_res = coord.coordinate(raw_input)
 
-                    eff_reg = resolve_effective_tool_registry(self.skill_manager)
-                    if eff_reg is not None and not isinstance(eff_reg, ToolRegistry):
-                        blocked_msg = (
-                            f"Ejecución local de '{tool_name}' bloqueada (fail-closed): "
-                            "el ToolRegistry asociado a SkillManager es inválido."
-                        )
-                        if self.memory is not None:
-                            self.memory.add_message("assistant", blocked_msg)
-                        return TurnResult(
-                            response=blocked_msg,
-                            global_mode=self.global_mode,
-                            effective_mode=self.effective_mode,
-                            final_provider="Skill Local",
-                            effective_model=None,
-                            selection_source="RUNTIME_READINESS_BLOCK",
-                            selection_reason="Bloqueo fail-closed por ToolRegistry inválido en SkillManager.",
-                            skill_name=tool_name,
-                            skill_class=skill_class,
-                            diagnostic_line=diag,
-                            is_error=True,
-                        )
-
-                    mutable_ok, block_reason = self._check_mutable_allowed()
-                    if not mutable_ok:
-                        skill_inst = (
-                            self.skill_manager.skills.get(tool_name)
-                            if hasattr(self.skill_manager, "skills")
-                            else None
-                        )
-                        if is_mutable_skill_call(tool_name, params, skill_inst, registry=eff_reg):
-                            blocked_msg = (
-                                block_reason
-                                or f"Operación mutable '{tool_name}' bloqueada porque N5 está en estado BLOCKED."
-                            )
-                            if self.memory is not None:
-                                self.memory.add_message("assistant", blocked_msg)
-                            return TurnResult(
-                                response=blocked_msg,
-                                global_mode=self.global_mode,
-                                effective_mode=self.effective_mode,
-                                final_provider="Skill Local",
-                                effective_model=None,
-                                selection_source="RUNTIME_READINESS_BLOCK",
-                                selection_reason="Bloqueo fail-closed de skill mutable por N5 BLOCKED.",
-                                skill_name=tool_name,
-                                skill_class=skill_class,
-                                diagnostic_line=diag,
-                                is_error=True,
-                            )
-                    if sfx is not None and hasattr(sfx, "confirm"):
-                        try:
-                            sfx.confirm()
-                        except Exception:
-                            pass
-                    if hasattr(self.skill_manager, "execute_skill_with_envelope"):
-                        reply_text, untrusted_envelope = self.skill_manager.execute_skill_with_envelope(
-                            tool_name, **params
-                        )
-                    else:
-                        reply_text = self.skill_manager.execute_skill(tool_name, **params)
-                        untrusted_envelope = None
-                    is_untrusted_skill = (tool_name == "web_extraction") or (untrusted_envelope is not None)
-
-                if self.memory is not None and reply_text:
-                    if is_untrusted_skill:
-                        # Frontera estructural de confianza (F-05): el contenido web extraído jamás
-                        # se promociona a `assistant` ni ingresa en `system_prompt`.
-                        if hasattr(self.memory, "add_external_reference"):
-                            self.memory.add_external_reference(
-                                reply_text,
-                                tool_name=str(local_decision.get("tool_name") or "web_extraction"),
-                                envelope=untrusted_envelope,
-                            )
-                    else:
-                        self.memory.add_message("assistant", reply_text)
-
-                return TurnResult(
-                    response=reply_text,
-                    global_mode=self.global_mode,
-                    effective_mode=self.effective_mode,
-                    final_provider="Skill Local",
-                    effective_model=None,
-                    selection_source="LOCAL_SKILL",
-                    selection_reason=self.selection_reason,
-                    skill_name=local_decision.get("tool_name"),
-                    skill_class=skill_class,
-                    diagnostic_line=diag,
+            turn_coord_result = coord_res
+            if not bool(getattr(coord_res, "delegate_to_conversation", False)):
+                return self._map_non_conversational_coordination_result(
+                    raw_input=raw_input,
+                    coord_res=coord_res,
+                    voice_mode=voice_mode,
+                    sfx=sfx,
                 )
 
         # 3. Selección del motor para la consulta conversacional (One-Shot > Global > AUTO)
@@ -1628,6 +2335,7 @@ class BrainManager:
             fallback_info=fallback_summary,
             diagnostic_line=diag_line,
             is_error=failed,
+            coordination_result=turn_coord_result,
         )
 
     def _generate_with_fallback_policy(

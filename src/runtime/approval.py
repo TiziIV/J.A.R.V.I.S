@@ -775,6 +775,102 @@ class ApprovalRequest:
             prompt_timeout_seconds=prompt_timeout_seconds,
         )
 
+    @staticmethod
+    def build_runtime_tool_binding(
+        *,
+        proposal_id: str,
+        session_id: str,
+        tool_id: str,
+        target_hash: str,
+        normalized_params: Mapping[str, Any],
+        execution_channel: str = "direct_skill",
+        risk_level: str = "sensitive_operation",
+    ) -> ApprovalTargetBinding:
+        """Construye el vínculo criptográfico canónico para una propuesta `PreparedToolDispatch`."""
+        if not _is_clean_identifier(proposal_id, min_len=6):
+            raise ValueError("proposal_id inválido para vincular aprobación de herramienta runtime.")
+        if not _is_clean_identifier(session_id, min_len=6):
+            raise ValueError("session_id inválido para vincular aprobación de herramienta runtime.")
+        if not _is_clean_identifier(tool_id, min_len=1):
+            raise ValueError("tool_id inválido para vincular aprobación de herramienta runtime.")
+        if not _is_clean_identifier(target_hash, min_len=16):
+            raise ValueError("target_hash inválido para vincular aprobación de herramienta runtime.")
+        if not isinstance(normalized_params, Mapping):
+            raise ValueError("normalized_params debe ser un mapeo válido.")
+
+        fingerprint = compute_parameters_fingerprint(
+            {
+                "proposal_id": proposal_id,
+                "session_id": session_id,
+                "tool_id": tool_id,
+                "execution_channel": execution_channel,
+                "risk_level": risk_level,
+                "parameters": dict(normalized_params),
+            }
+        )
+        return ApprovalTargetBinding(
+            target_kind=ApprovalTargetKind.RUNTIME_OPERATION,
+            plan_id=proposal_id,
+            execution_id=session_id,
+            target_hash=target_hash,
+            parameters_fingerprint=fingerprint,
+            operation_ids=(tool_id,),
+            execution_channel=execution_channel,
+            risk_level=risk_level,
+        )
+
+    @classmethod
+    def for_runtime_tool(
+        cls,
+        *,
+        proposal_id: str,
+        session_id: str,
+        tool_id: str,
+        skill_class_name: str,
+        target_hash: str,
+        normalized_params: Mapping[str, Any],
+        execution_channel: str = "direct_skill",
+        risk_level: str = "sensitive_operation",
+        mutability_scope: str = "system_state",
+        ttl_seconds: Optional[float] = None,
+        prompt_timeout_seconds: Optional[float] = None,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> "ApprovalRequest":
+        """Crea una solicitud de aprobación explícita vinculada a una herramienta directa gobernada."""
+        binding = cls.build_runtime_tool_binding(
+            proposal_id=proposal_id,
+            session_id=session_id,
+            tool_id=tool_id,
+            target_hash=target_hash,
+            normalized_params=normalized_params,
+            execution_channel=execution_channel,
+            risk_level=risk_level,
+        )
+        clean_tool = _sanitize_single_line(tool_id, max_len=64) or "tool"
+        clean_cls = _sanitize_single_line(skill_class_name, max_len=80) or "Skill"
+        clean_mut = _sanitize_single_line(mutability_scope, max_len=40) or "system_state"
+        preview = ApprovalItemPreview(
+            item_id=clean_tool,
+            title=f"Ejecutar herramienta '{clean_tool}' ({clean_cls})",
+            operation_name=f"{execution_channel}:{clean_tool}",
+            risk_level=binding.risk_level,
+            scope_detail=f"sesion={session_id}, mutabilidad={clean_mut}",
+            redacted_params=_format_redacted_params(dict(normalized_params)),
+        )
+        effective_ttl = (
+            float(ttl_seconds) if ttl_seconds is not None else _resolve_default_ttl_seconds()
+        )
+        return cls(
+            request_id=f"req_rt_{secrets.token_hex(12)}",
+            prompt_nonce=secrets.token_hex(4),
+            binding=binding,
+            summary=f"[Runtime] Ejecutar habilidad '{clean_tool}' ({clean_cls})",
+            items=(preview,),
+            created_at_monotonic=float(clock_fn()),
+            ttl_seconds=effective_ttl,
+            prompt_timeout_seconds=prompt_timeout_seconds,
+        )
+
 
 @dataclass(frozen=True)
 class ApprovalDecision:

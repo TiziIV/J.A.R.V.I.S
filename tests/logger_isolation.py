@@ -132,6 +132,7 @@ class IsolatedLoggingContext:
         self._preexisting_handler_ids: set[int] = set()
         self._created_handlers: list[logging.Handler] = []
         self._isolated_file_handler: Optional[logging.FileHandler] = None
+        self._previous_env_log_file: Optional[str] = None
         self._entered: bool = False
 
     @property
@@ -167,6 +168,8 @@ class IsolatedLoggingContext:
             )
 
         self._entered = True
+        self._previous_env_log_file = os.environ.get("JARVIS_LOG_FILE")
+        os.environ["JARVIS_LOG_FILE"] = str(self.log_file)
         try:
             iso_handler = create_file_handler(
                 self.log_file,
@@ -265,6 +268,11 @@ class IsolatedLoggingContext:
         self._snapshots.clear()
         self._initial_logger_names.clear()
         self._preexisting_handler_ids.clear()
+        if self._previous_env_log_file is None:
+            os.environ.pop("JARVIS_LOG_FILE", None)
+        else:
+            os.environ["JARVIS_LOG_FILE"] = self._previous_env_log_file
+        self._previous_env_log_file = None
         self._entered = False
 
         if exc_type is None and cleanup_errors:

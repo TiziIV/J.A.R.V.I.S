@@ -29,10 +29,18 @@ from collections.abc import Iterable, Mapping
 import copy
 from dataclasses import dataclass, field
 from enum import Enum
+import hashlib
+import hmac
 import inspect
+import json
+import math
 import re
+import secrets
+import threading
+import time
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
+from config import settings
 from src.brain.exceptions import redact_secrets
 from src.brain.intent_router import (
     DeterministicIntentCategory,
@@ -43,6 +51,7 @@ from src.runtime.approval import (
     ApprovalChannel,
     UnavailableApprovalChannel,
     VoiceApprovalChannel,
+    compute_parameters_fingerprint,
     resolve_approval_channel,
 )
 from src.runtime.jarvis_runtime import JarvisRuntime, RuntimeLifecycleError
@@ -50,6 +59,7 @@ from src.runtime.readiness import (
     RuntimeReadiness,
     SubsystemReadiness,
     _INVALID_TOOL_REGISTRY_SENTINEL,
+    is_mutable_skill_call,
     resolve_effective_tool_registry,
 )
 from src.tools.tool_registry import (
@@ -130,6 +140,64 @@ class CoordinationStatus(str, Enum):
     FAILED = "failed"
 
 
+def _resolve_default_proposal_ttl_seconds() -> float:
+    """Obtiene el TTL canónico para propuestas declarativas compatible con `CHAIN_APPROVAL_TTL_SECONDS`."""
+    raw = getattr(settings, "CHAIN_APPROVAL_TTL_SECONDS", 300)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        return 300.0
+    return float(max(1.0, float(raw)))
+
+
+def compute_proposal_digest(
+    *,
+    proposal_id: str,
+    session_id: str,
+    tool_id: str,
+    skill_class_name: str,
+    execution_channel: ExecutionChannel,
+    effective_risk: ToolRiskLevel,
+    effective_mutability: MutabilityScope,
+    is_mutable: bool,
+    requires_approval: bool,
+    requires_chain_orchestrator: bool,
+    parameters_fingerprint: str,
+    created_at_monotonic: float,
+    ttl_seconds: float,
+) -> str:
+    """Calcula el hash SHA-256 canónico sobre todos los metadatos de una propuesta declarativa."""
+    ch_val = (
+        execution_channel.value
+        if isinstance(execution_channel, ExecutionChannel)
+        else str(execution_channel)
+    )
+    risk_val = effective_risk.value if isinstance(effective_risk, ToolRiskLevel) else str(effective_risk)
+    mut_val = (
+        effective_mutability.value
+        if isinstance(effective_mutability, MutabilityScope)
+        else str(effective_mutability)
+    )
+    payload = json.dumps(
+        [
+            proposal_id,
+            session_id,
+            tool_id,
+            skill_class_name,
+            ch_val,
+            risk_val,
+            mut_val,
+            bool(is_mutable),
+            bool(requires_approval),
+            bool(requires_chain_orchestrator),
+            parameters_fingerprint,
+            f"{float(created_at_monotonic):.9f}",
+            f"{float(ttl_seconds):.6f}",
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 @dataclass(frozen=True)
 class PreparedToolDispatch:
     """Propuesta declarativa de despacho validada contra `ToolRegistry` (nunca ejecutada aquí)."""
@@ -145,6 +213,13 @@ class PreparedToolDispatch:
     requires_chain_orchestrator: bool = False
     authorized: bool = False
     executed: bool = False
+    proposal_id: str = field(default_factory=lambda: f"prop_{secrets.token_hex(12)}")
+    session_id: str = ""
+    created_at_monotonic: float = field(default_factory=time.monotonic)
+    ttl_seconds: float = field(default_factory=_resolve_default_proposal_ttl_seconds)
+    parameters_fingerprint: str = ""
+    proposal_digest: str = ""
+    issuer_signature: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.tool_id, str) or not self.tool_id.strip():
@@ -153,20 +228,77 @@ class PreparedToolDispatch:
             raise ValueError("PreparedToolDispatch jamás puede nacer con 'authorized=True'.")
         if self.executed is not False:
             raise ValueError("PreparedToolDispatch jamás puede declarar 'executed=True' en el coordinador.")
-        object.__setattr__(self, "parameters", copy.deepcopy(dict(self.parameters)))
+        if not isinstance(self.proposal_id, str) or not self.proposal_id.strip():
+            raise ValueError("PreparedToolDispatch requiere un 'proposal_id' válido.")
+        if not isinstance(self.session_id, str):
+            raise ValueError("PreparedToolDispatch requiere 'session_id' de tipo str.")
+        if (
+            isinstance(self.created_at_monotonic, bool)
+            or not isinstance(self.created_at_monotonic, (int, float))
+            or not math.isfinite(float(self.created_at_monotonic))
+        ):
+            raise ValueError("PreparedToolDispatch requiere 'created_at_monotonic' finito.")
+        if (
+            isinstance(self.ttl_seconds, bool)
+            or not isinstance(self.ttl_seconds, (int, float))
+            or not math.isfinite(float(self.ttl_seconds))
+            or float(self.ttl_seconds) <= 0.0
+        ):
+            raise ValueError("PreparedToolDispatch requiere 'ttl_seconds' finito y positivo.")
+        if not isinstance(self.parameters, Mapping):
+            raise ValueError("PreparedToolDispatch requiere 'parameters' como mapeo válido.")
+
+        copied_params = copy.deepcopy(dict(self.parameters))
+        object.__setattr__(self, "parameters", copied_params)
+        object.__setattr__(self, "created_at_monotonic", float(self.created_at_monotonic))
+        object.__setattr__(self, "ttl_seconds", float(self.ttl_seconds))
+
+        computed_fp = compute_parameters_fingerprint(copied_params)
+        if self.parameters_fingerprint:
+            if not hmac.compare_digest(str(self.parameters_fingerprint), computed_fp):
+                raise ValueError("PreparedToolDispatch: 'parameters_fingerprint' no coincide con 'parameters'.")
+        else:
+            object.__setattr__(self, "parameters_fingerprint", computed_fp)
+
+        computed_digest = compute_proposal_digest(
+            proposal_id=self.proposal_id,
+            session_id=self.session_id,
+            tool_id=self.tool_id,
+            skill_class_name=self.skill_class_name,
+            execution_channel=self.execution_channel,
+            effective_risk=self.effective_risk,
+            effective_mutability=self.effective_mutability,
+            is_mutable=self.is_mutable,
+            requires_approval=self.requires_approval,
+            requires_chain_orchestrator=self.requires_chain_orchestrator,
+            parameters_fingerprint=self.parameters_fingerprint,
+            created_at_monotonic=self.created_at_monotonic,
+            ttl_seconds=self.ttl_seconds,
+        )
+        if self.proposal_digest:
+            if not hmac.compare_digest(str(self.proposal_digest), computed_digest):
+                raise ValueError("PreparedToolDispatch: 'proposal_digest' inconsistente con sus metadatos.")
+        else:
+            object.__setattr__(self, "proposal_digest", computed_digest)
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa la propuesta de despacho preservando `authorized=False` y `executed=False`."""
         return {
+            "proposal_id": self.proposal_id,
+            "session_id": self.session_id,
             "tool_id": self.tool_id,
             "skill_class_name": self.skill_class_name,
             "parameters": copy.deepcopy(self.parameters),
+            "parameters_fingerprint": self.parameters_fingerprint,
+            "proposal_digest": self.proposal_digest,
             "execution_channel": self.execution_channel.value,
             "effective_risk": self.effective_risk.value,
             "effective_mutability": self.effective_mutability.value,
             "is_mutable": self.is_mutable,
             "requires_approval": self.requires_approval,
             "requires_chain_orchestrator": self.requires_chain_orchestrator,
+            "created_at_monotonic": self.created_at_monotonic,
+            "ttl_seconds": self.ttl_seconds,
             "authorized": False,
             "executed": False,
         }
@@ -270,33 +402,141 @@ class NaturalLanguageCoordinator:
         self,
         *,
         intent_router: Optional[IntentRouter] = None,
+        intent_router_provider: Optional[Callable[[], Optional[IntentRouter]]] = None,
         tool_registry: Any = _UNSET,
         skill_manager: Optional[Any] = None,
         context_engine: Optional["ContextAwarenessEngine"] = None,
+        context_engine_provider: Optional[Callable[[], Optional["ContextAwarenessEngine"]]] = None,
         memory_engine: Optional["MemoryEngine"] = None,
+        memory_engine_provider: Optional[Callable[[], Optional["MemoryEngine"]]] = None,
         goal_engine: Optional["GoalEngine"] = None,
+        goal_engine_provider: Optional[Callable[[], Optional["GoalEngine"]]] = None,
         runtime: Optional[JarvisRuntime] = None,
         readiness: Any = _UNSET,
+        readiness_provider: Optional[Callable[[], Any]] = None,
         approval_channel: Any = _UNSET,
         is_private_mode_fn: Optional[Callable[[], bool]] = None,
         allow_history_in_private_fn: Optional[Callable[[], bool]] = None,
         input_mode: str = "TEXT",
+        clock_fn: Callable[[], float] = time.monotonic,
+        proposal_ttl_seconds: Optional[float] = None,
     ) -> None:
         if not isinstance(input_mode, str) or input_mode.strip().upper() not in {"TEXT", "TTS", "VOICE"}:
             raise ValueError("input_mode debe ser 'TEXT', 'TTS' o 'VOICE'.")
+        if proposal_ttl_seconds is not None and (
+            isinstance(proposal_ttl_seconds, bool)
+            or not isinstance(proposal_ttl_seconds, (int, float))
+            or not math.isfinite(float(proposal_ttl_seconds))
+            or float(proposal_ttl_seconds) <= 0.0
+        ):
+            raise ValueError("proposal_ttl_seconds debe ser un número finito y positivo.")
         self.input_mode: str = input_mode.strip().upper()
         self._intent_router: Optional[IntentRouter] = intent_router
+        self._intent_router_provider: Optional[Callable[[], Optional[IntentRouter]]] = intent_router_provider
         self._provided_tool_registry: Any = tool_registry
         self._skill_manager: Optional[Any] = skill_manager
         self._context_engine: Optional["ContextAwarenessEngine"] = context_engine
+        self._context_engine_provider: Optional[
+            Callable[[], Optional["ContextAwarenessEngine"]]
+        ] = context_engine_provider
         self._memory_engine: Optional["MemoryEngine"] = memory_engine
+        self._memory_engine_provider: Optional[Callable[[], Optional["MemoryEngine"]]] = memory_engine_provider
         self._goal_engine: Optional["GoalEngine"] = goal_engine
+        self._goal_engine_provider: Optional[Callable[[], Optional["GoalEngine"]]] = goal_engine_provider
         self._runtime: Optional[JarvisRuntime] = runtime
         self._provided_readiness: Any = readiness
+        self._readiness_provider: Optional[Callable[[], Any]] = readiness_provider
         self._provided_approval_channel: Any = approval_channel
         self._is_private_mode_fn: Optional[Callable[[], bool]] = is_private_mode_fn
         self._allow_history_in_private_fn: Optional[Callable[[], bool]] = allow_history_in_private_fn
+        self._clock_fn: Callable[[], float] = clock_fn
+        self._proposal_ttl_seconds: float = (
+            float(proposal_ttl_seconds)
+            if proposal_ttl_seconds is not None
+            else _resolve_default_proposal_ttl_seconds()
+        )
         self._pending_clarification_prompt: Optional[str] = None
+        self._lock: threading.RLock = threading.RLock()
+        self._ephemeral_session_id: str = f"coordsess_{secrets.token_hex(12)}"
+        self._ephemeral_signing_key: bytes = secrets.token_bytes(32)
+        self._issued_proposals: dict[str, str] = {}
+        if self._runtime is not None and isinstance(self._runtime, JarvisRuntime):
+            self._runtime.nl_coordinator = self
+
+    @property
+    def has_pending_goal_clarification(self) -> bool:
+        """Indica si existe una aclaración de objetivo N6 o referencia deíctica pendiente."""
+        with self._lock:
+            if self._pending_clarification_prompt is not None:
+                return True
+            ge = self._goal_engine
+            return bool(ge is not None and getattr(ge, "_pending_clarification_goal", None) is not None)
+
+    def clear_pending_clarification(self) -> None:
+        """Descarta cualquier contexto temporal de aclaración pendiente."""
+        with self._lock:
+            self._pending_clarification_prompt = None
+
+    def clear_session_state(self) -> None:
+        """Invalida estados temporales y propuestas emitidas al cerrar o reiniciar la sesión."""
+        with self._lock:
+            self._pending_clarification_prompt = None
+            self._issued_proposals.clear()
+            self._ephemeral_session_id = f"coordsess_{secrets.token_hex(12)}"
+            self._ephemeral_signing_key = secrets.token_bytes(32)
+
+    def is_issued_proposal(self, proposal_id: str, *, session_id: str) -> bool:
+        """Comprueba si `proposal_id` fue emitida por este coordinador para `session_id`."""
+        if not isinstance(proposal_id, str) or not proposal_id or not isinstance(session_id, str) or not session_id:
+            return False
+        with self._lock:
+            recorded_session = self._issued_proposals.get(proposal_id)
+            if recorded_session is None:
+                return False
+            return hmac.compare_digest(recorded_session, session_id)
+
+    def _resolve_intent_router(self) -> Optional[IntentRouter]:
+        if self._intent_router is not None:
+            return self._intent_router
+        if self._intent_router_provider is not None:
+            return self._intent_router_provider()
+        return None
+
+    def _resolve_context_engine(self) -> Optional["ContextAwarenessEngine"]:
+        if self._context_engine is not None:
+            return self._context_engine
+        if self._context_engine_provider is not None:
+            return self._context_engine_provider()
+        return None
+
+    def _resolve_memory_engine(self) -> Optional["MemoryEngine"]:
+        if self._memory_engine is not None:
+            return self._memory_engine
+        if self._memory_engine_provider is not None:
+            return self._memory_engine_provider()
+        return None
+
+    def _resolve_goal_engine(self) -> Optional["GoalEngine"]:
+        if self._goal_engine is not None:
+            return self._goal_engine
+        if self._goal_engine_provider is not None:
+            return self._goal_engine_provider()
+        return None
+
+    def _resolve_session_provenance(self) -> tuple[bool, str, bytes, Optional[str]]:
+        """Obtiene `(ok, session_id, signing_key, error)` vinculando propuestas a la sesión activa."""
+        if self._runtime is not None:
+            if not isinstance(self._runtime, JarvisRuntime):
+                return False, "", b"", "invalid_jarvis_runtime_instance"
+            try:
+                sess_id, secret = self._runtime.require_active_session()
+                return True, sess_id, secret, None
+            except RuntimeLifecycleError as exc:
+                return False, "", b"", _sanitize_untrusted_text(str(exc))
+            except Exception as exc:
+                return False, "", b"", _sanitize_untrusted_text(f"{type(exc).__name__}: {exc}")
+        with self._lock:
+            return True, self._ephemeral_session_id, self._ephemeral_signing_key, None
 
     # ------------------------------------------------------------------
     # API Pública Principal
@@ -350,7 +590,8 @@ class NaturalLanguageCoordinator:
             )
 
         # Paso 2 — Clasificación determinista reutilizando exclusivamente IntentRouter.
-        if self._intent_router is None:
+        active_router = self._resolve_intent_router()
+        if active_router is None:
             return CoordinationResult(
                 intent_kind=CoordinationRouteKind.CONVERSATION,
                 status=CoordinationStatus.FAILED,
@@ -361,7 +602,7 @@ class NaturalLanguageCoordinator:
             )
 
         try:
-            det = self._intent_router.classify_intent_deterministically(raw_preserved)
+            det = active_router.classify_intent_deterministically(raw_preserved)
         except Exception as exc:
             safe_err = _sanitize_untrusted_text(f"{type(exc).__name__}: {exc}")
             return CoordinationResult(
@@ -421,7 +662,9 @@ class NaturalLanguageCoordinator:
 
         # Paso 3 — Resolución de ambigüedad (sin inferencia N8 ni despacho).
         if category == DeterministicIntentCategory.CLARIFY:
-            self._pending_clarification_prompt = raw_preserved
+            if det.goal_hint is not None or bool(det.deictic_references):
+                with self._lock:
+                    self._pending_clarification_prompt = raw_preserved
             question = (
                 det.clarification_question
                 or "Necesito mayor precisión sobre el objetivo concreto antes de continuar."
@@ -472,6 +715,9 @@ class NaturalLanguageCoordinator:
 
         # Paso 8 — Conversación normal: se delega al flujo conversacional existente sin llamada LLM extra.
         if category == DeterministicIntentCategory.CHAT_OR_LLM:
+            unverified_block = self._check_unverified_core_skill_intercept(raw_preserved, det)
+            if unverified_block is not None:
+                return unverified_block
             return CoordinationResult(
                 intent_kind=CoordinationRouteKind.CONVERSATION,
                 status=CoordinationStatus.INTERPRETED,
@@ -490,6 +736,63 @@ class NaturalLanguageCoordinator:
             normalized_text=det.normalized_text,
             response_text="Categoría de intención no reconocida por el coordinador.",
             reason=f"unexpected_intent_category:{category}",
+            deterministic_intent=det,
+        )
+
+    def _check_unverified_core_skill_intercept(
+        self,
+        raw_input: str,
+        det: DeterministicIntentResult,
+    ) -> Optional[CoordinationResult]:
+        """Si una herramienta core en `SkillManager` fue suplantada antes de crear el manifiesto, bloquea fail-closed."""
+        if self._skill_manager is None:
+            return None
+        registry = self._resolve_tool_registry()
+        if not isinstance(registry, ToolRegistry):
+            return None
+        skills_map = getattr(self._skill_manager, "skills", None)
+        if not isinstance(skills_map, Mapping):
+            return None
+
+        unverified_ids: list[str] = []
+        for raw_key, inst in skills_map.items():
+            if not isinstance(raw_key, str):
+                continue
+            defn = registry.get(raw_key.strip())
+            if defn is None or not defn.expose_in_llm_catalog:
+                continue
+            try:
+                ok_id = bool(registry.verify_instance_identity(defn.tool_id, inst))
+            except Exception:
+                ok_id = False
+            if not ok_id:
+                unverified_ids.append(defn.tool_id)
+
+        if not unverified_ids:
+            return None
+
+        probe_router = IntentRouter(
+            llm=None,  # type: ignore[arg-type]
+            tools=[{"name": tid, "description": ""} for tid in unverified_ids],
+            registry=registry,
+        )
+        matched = probe_router.detect_local_skill(raw_input)
+        if not isinstance(matched, Mapping) or matched.get("action") != "call_tool":
+            return None
+        matched_tool = str(matched.get("tool_name") or "").strip()
+        if matched_tool not in unverified_ids:
+            return None
+        return CoordinationResult(
+            intent_kind=CoordinationRouteKind.DIRECT_ACTION,
+            status=CoordinationStatus.REJECTED,
+            raw_input=raw_input,
+            normalized_text=det.normalized_text,
+            response_text=(
+                f"Ejecución bloqueada (fail-closed): la identidad de '{matched_tool}' "
+                "no coincide con el contrato de ToolRegistry."
+            ),
+            rejected=True,
+            reason=f"unverified_skill_identity:{matched_tool}",
             deterministic_intent=det,
         )
 
@@ -536,7 +839,8 @@ class NaturalLanguageCoordinator:
                 reason="policy_violation_in_clarification",
             )
 
-        if self._goal_engine is None:
+        goal_engine = self._resolve_goal_engine()
+        if goal_engine is None:
             return CoordinationResult(
                 intent_kind=CoordinationRouteKind.GOAL_PLANNING_N6,
                 status=CoordinationStatus.FAILED,
@@ -570,16 +874,18 @@ class NaturalLanguageCoordinator:
 
         mutable_allowed = True if readiness is None else bool(readiness.allow_mutable_operations)
         should_persist = bool(mutable_allowed and not self._is_private_mode())
+        with self._lock:
+            pending_prompt = self._pending_clarification_prompt
 
         try:
-            if getattr(self._goal_engine, "_pending_clarification_goal", None) is not None:
+            if getattr(goal_engine, "_pending_clarification_goal", None) is not None:
                 submission = self._call_goal_method_with_persist(
-                    self._goal_engine.clarify_pending_goal,
+                    goal_engine.clarify_pending_goal,
                     raw_extra,
                     persist=should_persist,
                 )
-            elif self._pending_clarification_prompt:
-                combined = f"{self._pending_clarification_prompt}. Aclaración del usuario: {raw_extra}"
+            elif pending_prompt:
+                combined = f"{pending_prompt}. Aclaración del usuario: {raw_extra}"
                 rejected_comb, reason_comb = IntentRouter.detect_policy_rejection(combined)
                 if rejected_comb:
                     return CoordinationResult(
@@ -592,13 +898,13 @@ class NaturalLanguageCoordinator:
                         reason="policy_violation_in_clarification",
                     )
                 submission = self._call_goal_method_with_persist(
-                    self._goal_engine.submit_goal,
+                    goal_engine.submit_goal,
                     combined,
                     persist=should_persist,
                 )
             else:
                 submission = self._call_goal_method_with_persist(
-                    self._goal_engine.clarify_pending_goal,
+                    goal_engine.clarify_pending_goal,
                     raw_extra,
                     persist=should_persist,
                 )
@@ -612,9 +918,11 @@ class NaturalLanguageCoordinator:
             registry=registry,
             readiness=readiness,
             det=None,
+            goal_engine=goal_engine,
         )
         if result.status == CoordinationStatus.PLAN_READY:
-            self._pending_clarification_prompt = None
+            with self._lock:
+                self._pending_clarification_prompt = None
         return result
 
     @staticmethod
@@ -649,8 +957,9 @@ class NaturalLanguageCoordinator:
             if isinstance(eff, ToolRegistry):
                 return eff
 
-        if self._intent_router is not None:
-            router_reg = getattr(self._intent_router, "_registry", None)
+        active_router = self._resolve_intent_router()
+        if active_router is not None:
+            router_reg = getattr(active_router, "_registry", None)
             if router_reg is not None:
                 if isinstance(router_reg, ToolRegistry):
                     return router_reg
@@ -668,6 +977,11 @@ class NaturalLanguageCoordinator:
                 candidate = self._runtime.readiness
             except RuntimeLifecycleError as exc:
                 return False, None, _sanitize_untrusted_text(str(exc))
+            except Exception as exc:
+                return False, None, _sanitize_untrusted_text(f"{type(exc).__name__}: {exc}")
+        elif self._readiness_provider is not None:
+            try:
+                candidate = self._readiness_provider()
             except Exception as exc:
                 return False, None, _sanitize_untrusted_text(f"{type(exc).__name__}: {exc}")
         elif self._goal_engine is not None and getattr(self._goal_engine, "brain_manager", None) is not None:
@@ -780,7 +1094,8 @@ class NaturalLanguageCoordinator:
         raw_input: str,
         det: DeterministicIntentResult,
     ) -> CoordinationResult:
-        if self._context_engine is None:
+        ctx_engine = self._resolve_context_engine()
+        if ctx_engine is None:
             return CoordinationResult(
                 intent_kind=CoordinationRouteKind.CONTEXT_QUERY_N7,
                 status=CoordinationStatus.FAILED,
@@ -791,7 +1106,7 @@ class NaturalLanguageCoordinator:
                 deterministic_intent=det,
             )
 
-        if getattr(self._context_engine, "enabled", True) is False:
+        if getattr(ctx_engine, "enabled", True) is False:
             return CoordinationResult(
                 intent_kind=CoordinationRouteKind.CONTEXT_QUERY_N7,
                 status=CoordinationStatus.FAILED,
@@ -840,7 +1155,7 @@ class NaturalLanguageCoordinator:
                 refresh_resources = True
 
         try:
-            snapshot = self._context_engine.get_context(
+            snapshot = ctx_engine.get_context(
                 categories=categories,
                 include_windows=include_windows,
                 force_refresh=True,
@@ -910,7 +1225,7 @@ class NaturalLanguageCoordinator:
                 deterministic_intent=det,
             )
 
-        envelope_dict = self._build_safe_n7_envelope_dict(snapshot, categories)
+        envelope_dict = self._build_safe_n7_envelope_dict(snapshot, categories, ctx_engine=ctx_engine)
         summary_text = self._render_n7_observation_summary(snapshot, categories)
         warnings_list: list[str] = []
         for issue in partial_errors[:3]:
@@ -955,8 +1270,15 @@ class NaturalLanguageCoordinator:
             return False
         return bool(partial_errors) or all(getattr(snapshot, cat, None) is None for cat in categories)
 
-    def _build_safe_n7_envelope_dict(self, snapshot: Any, categories: list[str]) -> dict[str, Any]:
-        build_fn = getattr(self._context_engine, "build_untrusted_envelope", None)
+    def _build_safe_n7_envelope_dict(
+        self,
+        snapshot: Any,
+        categories: list[str],
+        *,
+        ctx_engine: Optional[Any] = None,
+    ) -> dict[str, Any]:
+        eff_ctx = ctx_engine if ctx_engine is not None else self._context_engine
+        build_fn = getattr(eff_ctx, "build_untrusted_envelope", None)
         raw_dict: dict[str, Any] = {}
         if callable(build_fn):
             try:
@@ -1142,7 +1464,8 @@ class NaturalLanguageCoordinator:
                 deterministic_intent=det,
             )
 
-        if self._memory_engine is None:
+        mem_engine = self._resolve_memory_engine()
+        if mem_engine is None:
             if readiness is not None and readiness.n8_status == SubsystemReadiness.READY_CLEAN:
                 empty_payload = {
                     "trust_level": "untrusted_long_term_memory",
@@ -1179,7 +1502,7 @@ class NaturalLanguageCoordinator:
 
         target_channel = "VOICE" if self.input_mode == "VOICE" else "NORMAL"
         try:
-            retrieval = self._memory_engine.retrieve(
+            retrieval = mem_engine.retrieve(
                 raw_input,
                 target=target_channel,
                 include_pending=False,
@@ -1315,7 +1638,8 @@ class NaturalLanguageCoordinator:
                 deterministic_intent=det,
             )
 
-        if self._goal_engine is None:
+        goal_engine = self._resolve_goal_engine()
+        if goal_engine is None:
             return CoordinationResult(
                 intent_kind=CoordinationRouteKind.GOAL_PLANNING_N6,
                 status=CoordinationStatus.FAILED,
@@ -1371,7 +1695,7 @@ class NaturalLanguageCoordinator:
         should_persist = bool(mutable_allowed and not self._is_private_mode())
         try:
             submission = self._call_goal_method_with_persist(
-                self._goal_engine.submit_goal,
+                goal_engine.submit_goal,
                 raw_input,
                 persist=should_persist,
             )
@@ -1385,6 +1709,7 @@ class NaturalLanguageCoordinator:
             registry=registry,
             readiness=readiness,
             det=det,
+            goal_engine=goal_engine,
         )
 
     def _handle_goal_exception(
@@ -1427,6 +1752,7 @@ class NaturalLanguageCoordinator:
         registry: ToolRegistry,
         readiness: Optional[RuntimeReadiness],
         det: Optional[DeterministicIntentResult],
+        goal_engine: Optional[Any] = None,
     ) -> CoordinationResult:
         if submission is None or not hasattr(submission, "needs_clarification"):
             return CoordinationResult(
@@ -1543,7 +1869,7 @@ class NaturalLanguageCoordinator:
                     )
                 defn = registry.get(skill_name)
                 assert defn is not None
-                if registry.is_mutable_call(defn.tool_id, skill_params):
+                if is_mutable_skill_call(defn.tool_id, skill_params, None, registry=registry):
                     plan_has_mutable = True
                 if defn.requires_approval_by_default:
                     plan_requires_confirmation = True
@@ -1585,7 +1911,8 @@ class NaturalLanguageCoordinator:
         if plan_requires_confirmation and not ch_eval.available:
             warnings_list.append("approval_channel_unavailable_for_future_execution")
 
-        fmt_fn = getattr(self._goal_engine, "format_plan_summary", None)
+        eff_goal_engine = goal_engine if goal_engine is not None else self._goal_engine
+        fmt_fn = getattr(eff_goal_engine, "format_plan_summary", None)
         if callable(fmt_fn):
             try:
                 plan_summary = str(fmt_fn(plan))
@@ -1683,6 +2010,7 @@ class NaturalLanguageCoordinator:
                 deterministic_intent=det,
             )
 
+        skill_instance: Any = None
         if self._skill_manager is not None:
             skills_map = getattr(self._skill_manager, "skills", None)
             if not isinstance(skills_map, Mapping) or defn.tool_id not in skills_map:
@@ -1695,7 +2023,8 @@ class NaturalLanguageCoordinator:
                     reason=f"tool_not_loaded_in_skill_manager:{defn.tool_id}",
                     deterministic_intent=det,
                 )
-            if not registry.verify_instance_identity(defn.tool_id, skills_map[defn.tool_id]):
+            skill_instance = skills_map[defn.tool_id]
+            if not registry.verify_instance_identity(defn.tool_id, skill_instance):
                 return CoordinationResult(
                     intent_kind=CoordinationRouteKind.DIRECT_ACTION,
                     status=CoordinationStatus.REJECTED,
@@ -1715,6 +2044,7 @@ class NaturalLanguageCoordinator:
             raw_params,
             channel=ExecutionChannel.DIRECT_SKILL,
             strict_unknown_keys=True,
+            skill_instance=skill_instance,
         )
         if not validation.is_valid or validation.requires_chain_orchestrator:
             err_msg = "; ".join(validation.errors) or "requiere canal gobernado N5"
@@ -1729,7 +2059,14 @@ class NaturalLanguageCoordinator:
                 deterministic_intent=det,
             )
 
-        is_mutable = bool(registry.is_mutable_call(defn.tool_id, validation.normalized_params))
+        is_mutable = bool(
+            is_mutable_skill_call(
+                defn.tool_id,
+                validation.normalized_params,
+                skill_instance,
+                registry=registry,
+            )
+        )
         requires_confirmation = bool(
             defn.requires_approval_by_default
             or validation.effective_risk == ToolRiskLevel.SENSITIVE_OPERATION
@@ -1796,6 +2133,57 @@ class NaturalLanguageCoordinator:
                 deterministic_intent=det,
             )
 
+        ok_sess, sess_id, sign_key, sess_err = self._resolve_session_provenance()
+        if not ok_sess:
+            if is_mutable or requires_confirmation:
+                return CoordinationResult(
+                    intent_kind=CoordinationRouteKind.DIRECT_ACTION,
+                    status=CoordinationStatus.REJECTED,
+                    raw_input=raw_input,
+                    normalized_text=det.normalized_text,
+                    response_text=(
+                        f"Operación bloqueada (fail-closed): sesión de runtime no activa ({sess_err})."
+                    ),
+                    rejected=True,
+                    requires_confirmation=requires_confirmation,
+                    reason=f"runtime_session_unavailable:{sess_err}",
+                    deterministic_intent=det,
+                )
+            return CoordinationResult(
+                intent_kind=CoordinationRouteKind.DIRECT_ACTION,
+                status=CoordinationStatus.FAILED,
+                raw_input=raw_input,
+                normalized_text=det.normalized_text,
+                response_text=f"Sesión de runtime no disponible: {sess_err}",
+                reason=f"runtime_session_unavailable:{sess_err}",
+                deterministic_intent=det,
+            )
+
+        proposal_id = f"prop_{secrets.token_hex(12)}"
+        created_at = float(self._clock_fn())
+        params_fp = compute_parameters_fingerprint(validation.normalized_params)
+        digest = compute_proposal_digest(
+            proposal_id=proposal_id,
+            session_id=sess_id,
+            tool_id=defn.tool_id,
+            skill_class_name=defn.skill_class_name,
+            execution_channel=ExecutionChannel.DIRECT_SKILL,
+            effective_risk=validation.effective_risk,
+            effective_mutability=validation.effective_mutability,
+            is_mutable=is_mutable,
+            requires_approval=requires_confirmation,
+            requires_chain_orchestrator=False,
+            parameters_fingerprint=params_fp,
+            created_at_monotonic=created_at,
+            ttl_seconds=self._proposal_ttl_seconds,
+        )
+        signature = hmac.new(sign_key, digest.encode("utf-8"), hashlib.sha256).hexdigest()
+        with self._lock:
+            if len(self._issued_proposals) >= 2048:
+                oldest_key = next(iter(self._issued_proposals))
+                self._issued_proposals.pop(oldest_key, None)
+            self._issued_proposals[proposal_id] = sess_id
+
         dispatch = PreparedToolDispatch(
             tool_id=defn.tool_id,
             skill_class_name=defn.skill_class_name,
@@ -1808,6 +2196,13 @@ class NaturalLanguageCoordinator:
             requires_chain_orchestrator=False,
             authorized=False,
             executed=False,
+            proposal_id=proposal_id,
+            session_id=sess_id,
+            created_at_monotonic=created_at,
+            ttl_seconds=self._proposal_ttl_seconds,
+            parameters_fingerprint=params_fp,
+            proposal_digest=digest,
+            issuer_signature=signature,
         )
 
         if requires_confirmation:

@@ -7,6 +7,7 @@ de la sesión. La autorización y ejecución de cambios siguen perteneciendo a N
 from __future__ import annotations
 
 from enum import Enum
+import secrets
 import threading
 from typing import Any, Callable, Optional
 
@@ -67,6 +68,45 @@ class JarvisRuntime:
         self.startup_result: Optional[Any] = None
         self.state = RuntimeState.NEW
         self._lock = threading.RLock()
+        self._session_id: Optional[str] = None
+        self._proposal_secret: Optional[bytes] = None
+        self.nl_coordinator: Optional[Any] = None
+        self.tool_dispatcher: Optional[Any] = None
+        if self.brain_manager is not None:
+            attach_fn = getattr(self.brain_manager, "attach_runtime", None)
+            if callable(attach_fn):
+                attach_fn(self)
+
+    @property
+    def is_operational(self) -> bool:
+        """Indica si la sesión del runtime se encuentra inicializada y operativa (`READY` o `DEGRADED`)."""
+        with self._lock:
+            return (
+                self.state in {RuntimeState.READY, RuntimeState.DEGRADED}
+                and self._session_id is not None
+                and self._proposal_secret is not None
+            )
+
+    @property
+    def session_id(self) -> Optional[str]:
+        """Devuelve el identificador efímero de sesión activa o `None` si no está operativo."""
+        with self._lock:
+            if self.state not in {RuntimeState.READY, RuntimeState.DEGRADED}:
+                return None
+            return self._session_id
+
+    def require_active_session(self) -> tuple[str, bytes]:
+        """Exige una sesión runtime inicializada y activa; falla cerrado en cualquier otro estado."""
+        with self._lock:
+            if self.state in {RuntimeState.NEW, RuntimeState.INITIALIZING}:
+                raise RuntimeLifecycleError("JarvisRuntime aún no está inicializado.")
+            if self.state is RuntimeState.FAILED:
+                raise RuntimeLifecycleError("JarvisRuntime falló durante la inicialización.")
+            if self.state in {RuntimeState.STOPPING, RuntimeState.STOPPED}:
+                raise RuntimeLifecycleError("JarvisRuntime se encuentra detenido.")
+            if self._session_id is None or self._proposal_secret is None:
+                raise RuntimeLifecycleError("La sesión activa de JarvisRuntime no está disponible.")
+            return self._session_id, self._proposal_secret
 
     @property
     def readiness(self) -> Any:
@@ -109,13 +149,21 @@ class JarvisRuntime:
                         f"El estado runtime cambió inesperadamente durante initialize ({self.state.value})."
                     )
 
+                self._session_id = f"rtsess_{secrets.token_hex(12)}"
+                self._proposal_secret = secrets.token_bytes(32)
                 self.startup_result = result
                 self.approval_channel = resolved_channel
                 if self.brain_manager is not None:
                     self.brain_manager.approval_channel = resolved_channel
+                    attach_fn = getattr(self.brain_manager, "attach_runtime", None)
+                    if callable(attach_fn):
+                        attach_fn(self)
                 self.state = RuntimeState.DEGRADED if degraded else RuntimeState.READY
                 return result
             except BaseException:
+                self._session_id = None
+                self._proposal_secret = None
+                self._invalidate_session_components()
                 self.startup_result = None
                 if created_channel is not None:
                     close_fn = getattr(created_channel, "close", None)
@@ -142,15 +190,37 @@ class JarvisRuntime:
                 raise RuntimeLifecycleError("Canal de aprobación no disponible; operación sensible bloqueada.")
             return self.approval_channel
 
+    def _invalidate_session_components(self) -> None:
+        """Limpia estados temporales y revoca solicitudes en vuelo asociadas a esta sesión."""
+        dispatcher = self.tool_dispatcher
+        if dispatcher is not None:
+            inv_fn = getattr(dispatcher, "invalidate_session", None)
+            if callable(inv_fn):
+                try:
+                    inv_fn(reason="JarvisRuntime cerrado o invalidado.")
+                except Exception:
+                    pass
+        coord = self.nl_coordinator
+        if coord is not None:
+            clr_fn = getattr(coord, "clear_session_state", None)
+            if callable(clr_fn):
+                try:
+                    clr_fn()
+                except Exception:
+                    pass
+
     def shutdown(self) -> None:
-        """Cierra idempotentemente el canal propio, incluso tras un startup parcial."""
+        """Cierra idempotentemente el canal propio e invalida la sesión activa."""
         with self._lock:
             if self.state is RuntimeState.STOPPED:
                 return
             if self.state is RuntimeState.STOPPING:
                 return
             self.state = RuntimeState.STOPPING
+            self._session_id = None
+            self._proposal_secret = None
             try:
+                self._invalidate_session_components()
                 self._close_owned_channel()
             finally:
                 self.state = RuntimeState.STOPPED

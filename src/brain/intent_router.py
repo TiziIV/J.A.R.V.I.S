@@ -273,7 +273,7 @@ _N7_MUTATION_GUARD_RE: re.Pattern[str] = re.compile(
 # Consultas históricas y consultivas hacia memoria a largo plazo N8 (estrictamente solo lectura).
 _N8_HISTORY_QUERY_RE: re.Pattern[str] = re.compile(
     r"\b(?:recorda(?:me|s)?|recuerdas|acordas|te\s+acordas|consulta(?:r)?\s+(?:en\s+)?(?:tu\s+|mi\s+|la\s+)?memoria|"
-    r"que\s+(?:preferencias?|experiencias?|decisiones?|recuerdos?)\s+(?:tenes|tienes|hay|guardaste|registraste)|"
+    r"que\s+(?:preferencias?|experiencias?|decisiones?|recuerdos?)\s+(?:tenes|tienes|hay|guardaste|registraste|tengo\s+(?:guardad[oa]s?|registrad[oa]s?))|"
     r"que\s+(?:optimizaciones?|cambios?|ajustes?|configuraciones?)\s+(?:hicimos|aplicamos|probamos|guardaste)\s+(?:antes|anteriormente|la\s+ultima\s+vez)|"
     r"experiencias?\s+(?:previas?|anteriores|pasadas|historicas)|historial\s+de\s+(?:experiencias|preferencias|decisiones))\b"
 )
@@ -977,9 +977,14 @@ class IntentRouter:
                         channel=ExecutionChannel.DIRECT_SKILL,
                         strict_unknown_keys=True,
                     )
-                    is_mutable = bool(self._registry.is_mutable_call(defn.tool_id, params))
+                    try:
+                        is_mutable = bool(self._registry.is_mutable_call(defn.tool_id, params))
+                    except Exception:
+                        # Bloqueo preventivo (fail-closed) si el clasificador lanza excepción.
+                        is_mutable = True
                     requires_approval = bool(
                         defn.requires_approval_by_default
+                        or is_mutable
                         or validation.effective_risk == ToolRiskLevel.SENSITIVE_OPERATION
                         or validation.effective_mutability != MutabilityScope.NONE
                         or validation.requires_chain_orchestrator

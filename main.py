@@ -395,11 +395,30 @@ def run_console_session(
     )
     memory_console_handler: Any = memory_handler
     memory_capture_instance: Any = memory_capture_service
-    active_approval_channel: Any = (
-        approval_channel
-        if approval_channel is not None
-        else ConsoleApprovalChannel(input_fn=input_fn, output_fn=output_fn)
-    )
+    scoped_runtime: Optional[JarvisRuntime] = None
+    attached_rt = getattr(brain_manager, "runtime", None)
+    if isinstance(attached_rt, JarvisRuntime) and attached_rt.is_operational:
+        active_approval_channel: Any = (
+            approval_channel
+            if approval_channel is not None
+            else attached_rt.require_approval_channel()
+        )
+    else:
+        scoped_runtime = JarvisRuntime(
+            brain_manager,
+            input_mode="TTS" if tts_active else "TEXT",
+            approval_channel=approval_channel,
+            input_fn=input_fn,
+            output_fn=output_fn,
+        )
+        scoped_runtime.initialize(
+            lambda _mgr, *, input_mode: StartupInspectionResult(
+                readiness=active_readiness,
+                orchestrator=chain_orchestrator,
+                memory_engine=memory_engine_instance,
+            )
+        )
+        active_approval_channel = scoped_runtime.require_approval_channel()
     brain_manager.approval_channel = active_approval_channel
 
     # Rutas efectivas de la sesión sincronizadas con RuntimeReadiness para evitar
@@ -714,6 +733,20 @@ def run_console_session(
             )
         return goal_console_handler
 
+    cfg_nl_fn = getattr(brain_manager, "configure_nl_subsystems", None)
+    if callable(cfg_nl_fn):
+        cfg_nl_fn(
+            context_engine_provider=_ensure_context_engine,
+            goal_engine_provider=lambda: _ensure_goal_handler().engine,
+            memory_engine_provider=(
+                (lambda: None)
+                if active_readiness.n8_status in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}
+                else _resolve_existing_memory_engine
+            ),
+            is_private_mode_fn=_is_private_mode_active,
+            allow_history_in_private_fn=_allow_history_in_private,
+        )
+
     def _ensure_tts() -> Any:
         nonlocal tts_engine
         if tts_engine is None:
@@ -781,6 +814,12 @@ def run_console_session(
             if lowered in ("/limpiar", "/clear"):
                 if brain_manager.memory is not None:
                     brain_manager.memory.clear()
+                nl_coord = getattr(brain_manager, "_nl_coordinator", None)
+                if nl_coord is not None and hasattr(nl_coord, "clear_pending_clarification"):
+                    try:
+                        nl_coord.clear_pending_clarification()
+                    except Exception:
+                        pass
                 msg = "Contexto de conversación limpiado, señor."
                 output_fn(f"JARVIS: {msg}")
                 if tts_active and tts_engine is not None:
@@ -1170,6 +1209,16 @@ def run_console_session(
                 tts_engine.close()
             except Exception:
                 pass
+        clr_nl_fn = getattr(brain_manager, "clear_nl_subsystems", None)
+        if callable(clr_nl_fn):
+            clr_nl_fn()
+        if scoped_runtime is not None:
+            try:
+                scoped_runtime.shutdown()
+            finally:
+                det_rt_fn = getattr(brain_manager, "detach_runtime", None)
+                if callable(det_rt_fn):
+                    det_rt_fn(scoped_runtime)
 
 
 def run_voice_session(
@@ -1213,12 +1262,49 @@ def run_voice_session(
         active_readiness = runtime_readiness
         _bind_readiness_guards(brain_manager, active_readiness)
 
-    active_voice_approval_channel: Any = (
-        approval_channel
-        if approval_channel is not None
-        else VoiceApprovalChannel(notify_fn=print)
-    )
+    scoped_voice_runtime: Optional[JarvisRuntime] = None
+    attached_voice_rt = getattr(brain_manager, "runtime", None)
+    if isinstance(attached_voice_rt, JarvisRuntime) and attached_voice_rt.is_operational:
+        active_voice_approval_channel: Any = (
+            approval_channel
+            if approval_channel is not None
+            else attached_voice_rt.require_approval_channel()
+        )
+    else:
+        scoped_voice_runtime = JarvisRuntime(
+            brain_manager,
+            input_mode="VOICE",
+            approval_channel=approval_channel,
+            output_fn=print,
+        )
+        scoped_voice_runtime.initialize(
+            lambda _mgr, *, input_mode: StartupInspectionResult(
+                readiness=active_readiness,
+            )
+        )
+        active_voice_approval_channel = scoped_voice_runtime.require_approval_channel()
     brain_manager.approval_channel = active_voice_approval_channel
+
+    voice_context_engine: Any = None
+
+    def _ensure_voice_context_engine() -> Any:
+        nonlocal voice_context_engine
+        if voice_context_engine is None:
+            from src.context.engine import ContextAwarenessEngine
+
+            voice_context_engine = ContextAwarenessEngine()
+        return voice_context_engine
+
+    cfg_voice_nl_fn = getattr(brain_manager, "configure_nl_subsystems", None)
+    if callable(cfg_voice_nl_fn):
+        cfg_voice_nl_fn(
+            context_engine_provider=_ensure_voice_context_engine,
+            memory_engine_provider=lambda: (
+                None
+                if active_readiness.n8_status in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}
+                else getattr(brain_manager, "memory_engine", None)
+            ),
+        )
 
     startup_notice = active_readiness.format_startup_notice()
     if startup_notice:
@@ -1369,6 +1455,16 @@ def run_voice_session(
             tray.stop()
         except Exception:
             pass
+        clr_voice_nl_fn = getattr(brain_manager, "clear_nl_subsystems", None)
+        if callable(clr_voice_nl_fn):
+            clr_voice_nl_fn()
+        if scoped_voice_runtime is not None:
+            try:
+                scoped_voice_runtime.shutdown()
+            finally:
+                det_voice_rt_fn = getattr(brain_manager, "detach_runtime", None)
+                if callable(det_voice_rt_fn):
+                    det_voice_rt_fn(scoped_voice_runtime)
 
     print("\n=== Sesión de J.A.R.V.I.S. finalizada correctamente ===")
 

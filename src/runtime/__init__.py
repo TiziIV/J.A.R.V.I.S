@@ -64,6 +64,12 @@ from src.runtime.nl_coordinator import (
     CoordinationStatus,
     NaturalLanguageCoordinator,
     PreparedToolDispatch,
+    compute_proposal_digest,
+)
+from src.runtime.tool_dispatcher import (
+    GovernedDispatchResult,
+    GovernedDispatchStatus,
+    GovernedToolDispatcher,
 )
 
 __all__ = [
@@ -80,6 +86,9 @@ __all__ = [
     "CoordinationResult",
     "CoordinationRouteKind",
     "CoordinationStatus",
+    "GovernedDispatchResult",
+    "GovernedDispatchStatus",
+    "GovernedToolDispatcher",
     "N5InspectionStatus",
     "N5ReadinessReport",
     "N8InspectionStatus",
@@ -97,6 +106,7 @@ __all__ = [
     "VoiceApprovalChannel",
     "bind_readiness_guards",
     "compute_parameters_fingerprint",
+    "compute_proposal_digest",
     "evaluate_runtime_startup",
     "get_process_approval_session_id",
     "inspect_and_reconcile_n8",
