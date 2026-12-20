@@ -487,7 +487,6 @@ class TestB3CanonicalClassification(_BaseB3IsolatedTestCase):
             ("system_time", {}, TimeSkill()),
             ("  system_time  ", {}, TimeSkill()),
             ("system_info", {}, SystemInfoSkill()),
-            ("web_search", {"query": "arquitectura limpia"}, WebSearchSkill()),
             ("web_extraction", {"url": "https://example.org", "max_pages": 2}, WebExtractionSkill()),
         ]
         for name, params, inst in readonly_calls:
@@ -499,6 +498,8 @@ class TestB3CanonicalClassification(_BaseB3IsolatedTestCase):
 
         mutable_calls: list[tuple[str, dict[str, Any], Any]] = [
             ("app_launcher", {"app_name": "calculadora"}, AppLauncherSkill()),
+            # web_search abre el navegador del SO (webbrowser.open): SYSTEM_STATE con aprobación obligatoria.
+            ("web_search", {"query": "arquitectura limpia"}, WebSearchSkill()),
             ("activate_protocol", {"protocol_name": "estudio"}, StarkProtocolSkill()),
             ("volume_control", {"action": "subir"}, VolumeControlSkill()),
             ("media_control", {"action": "pausar"}, MediaControlSkill()),

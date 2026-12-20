@@ -421,12 +421,14 @@ class TestGoalPlannerB2(unittest.TestCase):
             self.assertNotIn("t_ai_bad", task_ids)
             self.assertNotIn("t_ai_forged", task_ids)
 
-        # Replanificación con parámetro inválido también se rechaza sin recortarlo
+        # Replanificación con parámetro inválido también se rechaza sin recortarlo.
+        # Usamos `web_extraction` (solo lectura real, sin efectos SYSTEM_STATE) como tarea
+        # inicial que falla y dispara la replanificación supervisada.
         fail_web = _BoundTestSkill(
-            "web_search",
+            "web_extraction",
             lambda **_: (_ for _ in ()).throw(RuntimeError("Fallo de red simulado")),
         )
-        sm_replan = _make_bound_skill_manager(overrides={"web_search": fail_web})
+        sm_replan = _make_bound_skill_manager(overrides={"web_extraction": fail_web})
         eng_replan = GoalEngine(
             skill_manager=sm_replan,
             goal_store=EphemeralGoalStore(),
@@ -441,17 +443,17 @@ class TestGoalPlannerB2(unittest.TestCase):
                 skill_params={"parametro_inventado": "valor"},
             )
         ]
-        t_search = GoalTask(
+        t_extract = GoalTask(
             task_id="t1_web",
-            title="Buscar",
+            title="Extraer datos",
             description="Falla",
-            skill_name="web_search",
-            skill_params={"query": "jarvis"},
+            skill_name="web_extraction",
+            skill_params={"url": "https://example.org"},
             max_retries=0,
         )
         p_rep = eng_replan.create_goal_and_plan(
             "Investigar documentación técnica sobre jarvis en internet",
-            custom_tasks=[t_search],
+            custom_tasks=[t_extract],
         )
         res_rep = eng_replan.execute_plan(p_rep, enable_replan=True)
         self.assertEqual(res_rep.final_status, GoalStatus.FAILED)

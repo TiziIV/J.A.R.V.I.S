@@ -108,6 +108,68 @@ class GovernedDispatchStatus(str, Enum):
     BLOCKED_APPROVAL = "blocked_approval"
 
 
+class ProposalReplayState(str, Enum):
+    """Estados explícitos del ciclo de vida antireplay de una propuesta en el despachador.
+
+    Los estados activos (`PROCESSING`, `PENDING_APPROVAL`, `EXECUTING`) nunca se purgan
+    mientras el despacho sigue en curso. Los estados terminales (`REJECTED`, `CANCELLED`,
+    `COMPLETED`) conservan protección antireplay hasta vencer su TTL y solo entonces son
+    elegibles para purga, evitando tanto el replay como la fuga permanente de capacidad.
+    """
+
+    PROCESSING = "processing"
+    PENDING_APPROVAL = "pending_approval"
+    EXECUTING = "executing"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    COMPLETED = "completed"
+
+
+_IN_FLIGHT_PROPOSAL_STATES: frozenset[ProposalReplayState] = frozenset(
+    {
+        ProposalReplayState.PROCESSING,
+        ProposalReplayState.PENDING_APPROVAL,
+        ProposalReplayState.EXECUTING,
+    }
+)
+
+_TERMINAL_PROPOSAL_STATES: frozenset[ProposalReplayState] = frozenset(
+    {
+        ProposalReplayState.REJECTED,
+        ProposalReplayState.CANCELLED,
+        ProposalReplayState.COMPLETED,
+    }
+)
+
+_ALLOWED_PROPOSAL_TRANSITIONS: dict[ProposalReplayState, frozenset[ProposalReplayState]] = {
+    ProposalReplayState.PROCESSING: frozenset(
+        {
+            ProposalReplayState.PENDING_APPROVAL,
+            ProposalReplayState.EXECUTING,
+            ProposalReplayState.REJECTED,
+            ProposalReplayState.CANCELLED,
+        }
+    ),
+    ProposalReplayState.PENDING_APPROVAL: frozenset(
+        {
+            ProposalReplayState.EXECUTING,
+            ProposalReplayState.REJECTED,
+            ProposalReplayState.CANCELLED,
+        }
+    ),
+    ProposalReplayState.EXECUTING: frozenset(
+        {
+            ProposalReplayState.COMPLETED,
+            ProposalReplayState.REJECTED,
+            ProposalReplayState.CANCELLED,
+        }
+    ),
+    ProposalReplayState.REJECTED: frozenset(),
+    ProposalReplayState.CANCELLED: frozenset(),
+    ProposalReplayState.COMPLETED: frozenset(),
+}
+
+
 @dataclass(frozen=True)
 class GovernedDispatchResult:
     """Resultado inmutable y verificable producido por `GovernedToolDispatcher`."""
@@ -186,17 +248,146 @@ class GovernedToolDispatcher:
         self._clock_fn: Callable[[], float] = clock_fn
         self._prompt_timeout_seconds: Optional[float] = prompt_timeout_seconds
         self._lock: threading.RLock = threading.RLock()
-        self._consumed_or_active_proposals: dict[str, str] = {}
+        self._consumed_or_active_proposals: dict[str, ProposalReplayState] = {}
+        self._proposal_deadlines: dict[str, float] = {}
         self._in_flight_requests: dict[str, ApprovalChannel] = {}
         if self._runtime is not None and isinstance(self._runtime, JarvisRuntime):
             self._runtime.tool_dispatcher = self
 
+    def _try_now(self) -> Optional[float]:
+        """Obtiene el reloj monotónico actual sin lanzar excepción (para limpieza segura)."""
+        try:
+            return self._now()
+        except Exception:
+            return None
+
+    def _purge_expired_locked(self, now: float) -> int:
+        """Purga únicamente entradas en estado terminal cuyo TTL ya venció (requiere `self._lock`).
+
+        Jamás expulsa propuestas activas (`PROCESSING`, `PENDING_APPROVAL`, `EXECUTING`)
+        ni entradas terminales cuya vigencia TTL todavía no expiró.
+        """
+        expired_ids = [
+            proposal_id
+            for proposal_id, state in self._consumed_or_active_proposals.items()
+            if state in _TERMINAL_PROPOSAL_STATES
+            and now > self._proposal_deadlines.get(proposal_id, float("inf"))
+        ]
+        for expired_id in expired_ids:
+            self._consumed_or_active_proposals.pop(expired_id, None)
+            self._proposal_deadlines.pop(expired_id, None)
+        return len(expired_ids)
+
+    def _transition_proposal_state(
+        self,
+        proposal_id: str,
+        target_state: ProposalReplayState,
+    ) -> bool:
+        """Aplica una transición validada bajo `self._lock`.
+
+        Retorna `True` solo si la propuesta existía en un estado compatible y se actualizó;
+        rechaza silenciosamente (retornando `False`) duplicados o transiciones desde estados
+        terminales ya sellados (por ejemplo, si `invalidate_session()` la marcó `CANCELLED`).
+        """
+        with self._lock:
+            current = self._consumed_or_active_proposals.get(proposal_id)
+            if current is None or current in _TERMINAL_PROPOSAL_STATES:
+                return False
+            allowed = _ALLOWED_PROPOSAL_TRANSITIONS.get(current, frozenset())
+            if target_state not in allowed:
+                return False
+            self._consumed_or_active_proposals[proposal_id] = target_state
+            return True
+
+    def _finalize_proposal_state(
+        self,
+        proposal_id: str,
+        preferred_terminal: ProposalReplayState,
+    ) -> ProposalReplayState | None:
+        """Garantiza que la propuesta abandone cualquier estado activo al salir de `dispatch()`.
+
+        Conserva siempre su entrada en `_consumed_or_active_proposals` y su deadline TTL para
+        bloquear replays durante toda su vigencia y permitir la purga automática tras expirar.
+        """
+        target = (
+            preferred_terminal
+            if preferred_terminal in _TERMINAL_PROPOSAL_STATES
+            else ProposalReplayState.REJECTED
+        )
+        with self._lock:
+            current = self._consumed_or_active_proposals.get(proposal_id)
+            if current is None:
+                return None
+            if current in _TERMINAL_PROPOSAL_STATES:
+                return current
+            allowed = _ALLOWED_PROPOSAL_TRANSITIONS.get(current, frozenset())
+            resolved = target if target in allowed else ProposalReplayState.REJECTED
+            self._consumed_or_active_proposals[proposal_id] = resolved
+            return resolved
+
+    @staticmethod
+    def _classify_terminal_state(result: GovernedDispatchResult) -> ProposalReplayState:
+        """Traduce el resultado de despacho al estado terminal antireplay correspondiente."""
+        if result.status in {
+            GovernedDispatchStatus.EXECUTED,
+            GovernedDispatchStatus.EXECUTION_ERROR,
+        }:
+            return ProposalReplayState.COMPLETED
+        if (
+            result.status is GovernedDispatchStatus.BLOCKED_RUNTIME
+            or result.decision_status == ApprovalDecisionStatus.CANCELLED.value
+        ):
+            return ProposalReplayState.CANCELLED
+        return ProposalReplayState.REJECTED
+
+    def get_proposal_state(self, proposal_id: str) -> Optional[ProposalReplayState]:
+        """Consulta de solo lectura del estado antireplay actual de una propuesta."""
+        with self._lock:
+            return self._consumed_or_active_proposals.get(proposal_id)
+
+    def tracked_proposal_count(self) -> int:
+        """Devuelve la cantidad de propuestas actualmente retenidas en el mapa antireplay."""
+        with self._lock:
+            return len(self._consumed_or_active_proposals)
+
+    def _read_tracked_proposal_state_and_deadline(
+        self,
+        proposal_id: str,
+    ) -> tuple[Optional[ProposalReplayState], Optional[float]]:
+        """Lee estado antireplay y deadline TTL bajo `self._lock` sin llamadas externas."""
+        with self._lock:
+            return (
+                self._consumed_or_active_proposals.get(proposal_id),
+                self._proposal_deadlines.get(proposal_id),
+            )
+
+    def _is_deadline_expired(self, deadline: Optional[float]) -> bool:
+        """Evalúa vencimiento TTL de forma fail-closed y fuera de locks del despachador."""
+        if deadline is None or not math.isfinite(deadline):
+            return True
+        try:
+            current_now = float(self._now())
+        except Exception:
+            return True
+        if not math.isfinite(current_now):
+            return True
+        return current_now > deadline
+
     def invalidate_session(self, *, reason: str = "Sesión de runtime cerrada.") -> None:
-        """Cancela/revoca cualquier solicitud pendiente y limpia el estado efímero de sesión."""
+        """Cancela/revoca cualquier solicitud pendiente y sella propuestas activas como `CANCELLED`.
+
+        Conserva los deadlines vigentes para impedir replays si la sesión aún no rotó y
+        purga las entradas terminales cuyo TTL ya venció, todo fuera de bloqueos cruzados.
+        """
+        now = self._try_now()
         with self._lock:
             in_flight = list(self._in_flight_requests.items())
             self._in_flight_requests.clear()
-            self._consumed_or_active_proposals.clear()
+            for proposal_id, state in list(self._consumed_or_active_proposals.items()):
+                if state in _IN_FLIGHT_PROPOSAL_STATES:
+                    self._consumed_or_active_proposals[proposal_id] = ProposalReplayState.CANCELLED
+            if now is not None:
+                self._purge_expired_locked(now)
 
         for req_id, channel in in_flight:
             try:
@@ -440,6 +631,9 @@ class GovernedToolDispatcher:
             )
 
         with self._lock:
+            # Solo se retiran entradas en estado terminal cuyo TTL ya venció; cualquier
+            # propuesta activa o vigente conserva su protección antireplay completa.
+            self._purge_expired_locked(now)
             if proposal.proposal_id in self._consumed_or_active_proposals:
                 return GovernedDispatchResult(
                     status=GovernedDispatchStatus.BLOCKED_REPLAY,
@@ -458,50 +652,124 @@ class GovernedToolDispatcher:
                     reason="proposal_replay_detected",
                 )
             if len(self._consumed_or_active_proposals) >= self._MAX_TRACKED_PROPOSALS:
-                oldest = next(iter(self._consumed_or_active_proposals))
-                self._consumed_or_active_proposals.pop(oldest, None)
-            self._consumed_or_active_proposals[proposal.proposal_id] = "active"
+                return GovernedDispatchResult(
+                    status=GovernedDispatchStatus.BLOCKED_REPLAY,
+                    executed=False,
+                    approved=False,
+                    is_error=True,
+                    tool_id=tool_label,
+                    skill_class_name=cls_label,
+                    response_text="Ejecución bloqueada (fail-closed): capacidad antireplay agotada.",
+                    selection_source="DISPATCH_SECURITY_BLOCK",
+                    proposal_id=proposal.proposal_id,
+                    session_id=active_session_id,
+                    reason="antireplay_capacity_exhausted",
+                )
+            self._consumed_or_active_proposals[proposal.proposal_id] = ProposalReplayState.PROCESSING
+            self._proposal_deadlines[proposal.proposal_id] = deadline
 
-        # 2–8. Validación completa contra RuntimeReadiness, ToolRegistry efectivo e instancia real.
-        pre_check = self._validate_live_execution_controls(
-            proposal=proposal,
-            runtime=runtime,
-            active_session_id=active_session_id,
-        )
-        if isinstance(pre_check, GovernedDispatchResult):
-            return pre_check
-
-        skill_mgr, registry, defn, skill_instance, normalized_params, canonical_is_mutable, canonical_requires_approval, validation = pre_check
-
-        # 5.1. Ruta directa gobernada para herramientas estrictamente de solo lectura.
-        if not canonical_requires_approval and not canonical_is_mutable:
-            return self._execute_verified_skill(
+        # Garantizamos que TODA salida (retorno temprano, rechazo, cancelación o excepción)
+        # saque la propuesta de estados activos hacia su estado terminal conservando su TTL.
+        terminal_state: ProposalReplayState = ProposalReplayState.REJECTED
+        try:
+            # 2–8. Validación completa contra RuntimeReadiness, ToolRegistry efectivo e instancia real.
+            pre_check = self._validate_live_execution_controls(
+                proposal=proposal,
                 runtime=runtime,
-                expected_session_id=active_session_id,
-                skill_manager=skill_mgr,
-                tool_id=defn.tool_id,
-                skill_class_name=defn.skill_class_name,
+                active_session_id=active_session_id,
+            )
+            if isinstance(pre_check, GovernedDispatchResult):
+                terminal_state = self._classify_terminal_state(pre_check)
+                return pre_check
+
+            (
+                skill_mgr,
+                registry,
+                defn,
+                skill_instance,
+                normalized_params,
+                canonical_is_mutable,
+                canonical_requires_approval,
+                validation,
+            ) = pre_check
+
+            # 5.1. Ruta directa gobernada para herramientas estrictamente de solo lectura.
+            if not canonical_requires_approval and not canonical_is_mutable:
+                if not self._transition_proposal_state(
+                    proposal.proposal_id,
+                    ProposalReplayState.EXECUTING,
+                ):
+                    terminal_state = ProposalReplayState.CANCELLED
+                    return GovernedDispatchResult(
+                        status=GovernedDispatchStatus.BLOCKED_RUNTIME,
+                        executed=False,
+                        approved=False,
+                        is_error=True,
+                        tool_id=defn.tool_id,
+                        skill_class_name=defn.skill_class_name,
+                        response_text=(
+                            "Ejecución abortada (fail-closed): la propuesta fue cancelada "
+                            "o invalidada antes de ejecutarse."
+                        ),
+                        selection_source="RUNTIME_LIFECYCLE_BLOCK",
+                        proposal_id=proposal.proposal_id,
+                        session_id=active_session_id,
+                        reason="proposal_cancelled_before_execution",
+                    )
+                res_ro = self._execute_verified_skill(
+                    runtime=runtime,
+                    expected_session_id=active_session_id,
+                    skill_manager=skill_mgr,
+                    tool_id=defn.tool_id,
+                    skill_class_name=defn.skill_class_name,
+                    normalized_params=normalized_params,
+                    proposal_id=proposal.proposal_id,
+                    approved=False,
+                    decision_id=None,
+                    decision_status=None,
+                    sfx=sfx,
+                )
+                terminal_state = self._classify_terminal_state(res_ro)
+                return res_ro
+
+            # 5.2 y 5.3. Ruta con confirmación humana explícita obligatoria vía ApprovalChannel del JarvisRuntime.
+            if not self._transition_proposal_state(
+                proposal.proposal_id,
+                ProposalReplayState.PENDING_APPROVAL,
+            ):
+                terminal_state = ProposalReplayState.CANCELLED
+                return GovernedDispatchResult(
+                    status=GovernedDispatchStatus.BLOCKED_RUNTIME,
+                    executed=False,
+                    approved=False,
+                    is_error=True,
+                    tool_id=defn.tool_id,
+                    skill_class_name=defn.skill_class_name,
+                    response_text=(
+                        "Operación bloqueada (fail-closed): la propuesta fue cancelada "
+                        "antes de solicitar confirmación humana."
+                    ),
+                    selection_source="RUNTIME_LIFECYCLE_BLOCK",
+                    proposal_id=proposal.proposal_id,
+                    session_id=active_session_id,
+                    reason="proposal_cancelled_before_approval",
+                )
+            res_app = self._dispatch_with_human_approval(
+                proposal=proposal,
+                runtime=runtime,
+                active_session_id=active_session_id,
+                active_secret=active_secret,
+                coordinator=coord,
+                defn=defn,
                 normalized_params=normalized_params,
-                proposal_id=proposal.proposal_id,
-                approved=False,
-                decision_id=None,
-                decision_status=None,
+                effective_risk=validation.effective_risk,
+                effective_mutability=validation.effective_mutability,
                 sfx=sfx,
             )
-
-        # 5.2 y 5.3. Ruta con confirmación humana explícita obligatoria vía ApprovalChannel del JarvisRuntime.
-        return self._dispatch_with_human_approval(
-            proposal=proposal,
-            runtime=runtime,
-            active_session_id=active_session_id,
-            active_secret=active_secret,
-            coordinator=coord,
-            defn=defn,
-            normalized_params=normalized_params,
-            effective_risk=validation.effective_risk,
-            effective_mutability=validation.effective_mutability,
-            sfx=sfx,
-        )
+            terminal_state = self._classify_terminal_state(res_app)
+            return res_app
+        finally:
+            self._finalize_proposal_state(proposal.proposal_id, terminal_state)
 
     def _validate_live_execution_controls(
         self,
@@ -924,8 +1192,27 @@ class GovernedToolDispatcher:
             or isinstance(channel, (VoiceApprovalChannel, UnavailableApprovalChannel))
         )
 
+        # Consultar propiedades del runtime antes del lock del dispatcher evita la
+        # inversión dispatcher→runtime frente al cierre runtime→dispatcher.
+        if not runtime.is_operational or runtime.session_id != active_session_id:
+            return GovernedDispatchResult(
+                status=GovernedDispatchStatus.BLOCKED_RUNTIME,
+                executed=False,
+                approved=False,
+                is_error=True,
+                tool_id=defn.tool_id,
+                skill_class_name=defn.skill_class_name,
+                response_text="Operación bloqueada (fail-closed): el runtime se cerró antes de solicitar aprobación.",
+                selection_source="RUNTIME_LIFECYCLE_BLOCK",
+                proposal_id=proposal.proposal_id,
+                session_id=active_session_id,
+                reason="runtime_closed_before_approval",
+            )
         with self._lock:
-            if not runtime.is_operational or runtime.session_id != active_session_id:
+            if (
+                self._consumed_or_active_proposals.get(proposal.proposal_id)
+                is not ProposalReplayState.PENDING_APPROVAL
+            ):
                 return GovernedDispatchResult(
                     status=GovernedDispatchStatus.BLOCKED_RUNTIME,
                     executed=False,
@@ -933,18 +1220,66 @@ class GovernedToolDispatcher:
                     is_error=True,
                     tool_id=defn.tool_id,
                     skill_class_name=defn.skill_class_name,
-                    response_text="Operación bloqueada (fail-closed): el runtime se cerró antes de solicitar aprobación.",
+                    response_text="Operación bloqueada (fail-closed): la propuesta fue cancelada antes de confirmar.",
                     selection_source="RUNTIME_LIFECYCLE_BLOCK",
                     proposal_id=proposal.proposal_id,
                     session_id=active_session_id,
-                    reason="runtime_closed_before_approval",
+                    reason="proposal_cancelled_before_approval_register",
                 )
             self._in_flight_requests[request.request_id] = channel
+
+        # Si shutdown ocurrió entre la primera comprobación y el registro de la
+        # solicitud, retiramos la solicitud antes de entrar en la espera humana.
+        if not runtime.is_operational or runtime.session_id != active_session_id:
+            with self._lock:
+                self._in_flight_requests.pop(request.request_id, None)
+            try:
+                channel.cancel_pending_request(
+                    request.request_id,
+                    reason="La sesión se invalidó antes de solicitar aprobación.",
+                )
+                channel.revoke_decision(
+                    request.request_id,
+                    reason="La sesión se invalidó antes de solicitar aprobación.",
+                )
+            except Exception:
+                pass
+            return GovernedDispatchResult(
+                status=GovernedDispatchStatus.BLOCKED_RUNTIME,
+                executed=False,
+                approved=False,
+                is_error=True,
+                tool_id=defn.tool_id,
+                skill_class_name=defn.skill_class_name,
+                response_text="Operación bloqueada (fail-closed): la sesión se invalidó antes de confirmar.",
+                selection_source="RUNTIME_LIFECYCLE_BLOCK",
+                proposal_id=proposal.proposal_id,
+                session_id=active_session_id,
+                reason="runtime_closed_before_approval_request",
+            )
 
         decision: Optional[ApprovalDecision] = None
         decision_consumed: bool = False
         try:
-            decision = channel.request_approval(request)
+            try:
+                decision = channel.request_approval(request)
+            except Exception as exc:
+                return GovernedDispatchResult(
+                    status=GovernedDispatchStatus.BLOCKED_APPROVAL,
+                    executed=False,
+                    approved=False,
+                    is_error=True,
+                    tool_id=defn.tool_id,
+                    skill_class_name=defn.skill_class_name,
+                    response_text=(
+                        f"Operación '{defn.tool_id}' bloqueada (fail-closed): error al solicitar "
+                        f"confirmación humana ({_safe_text(type(exc).__name__)})."
+                    ),
+                    selection_source="APPROVAL_BLOCKED",
+                    proposal_id=proposal.proposal_id,
+                    session_id=active_session_id,
+                    reason=f"approval_request_exception:{type(exc).__name__}",
+                )
 
             if channel_non_interactive_or_voice:
                 if isinstance(decision, ApprovalDecision) and decision.approved:
@@ -1129,6 +1464,48 @@ class GovernedToolDispatcher:
                 post_validation,
             ) = post_check
 
+            cur_state, cur_deadline = self._read_tracked_proposal_state_and_deadline(
+                proposal.proposal_id
+            )
+            if cur_state is not ProposalReplayState.PENDING_APPROVAL:
+                return GovernedDispatchResult(
+                    status=GovernedDispatchStatus.BLOCKED_RUNTIME,
+                    executed=False,
+                    approved=False,
+                    is_error=True,
+                    tool_id=post_defn.tool_id,
+                    skill_class_name=post_defn.skill_class_name,
+                    response_text=(
+                        "Operación abortada (fail-closed): la propuesta fue cancelada "
+                        "antes de consumir la confirmación."
+                    ),
+                    selection_source="RUNTIME_LIFECYCLE_BLOCK",
+                    proposal_id=proposal.proposal_id,
+                    session_id=active_session_id,
+                    decision_id=decision.decision_id,
+                    decision_status=decision.status.value,
+                    reason="proposal_cancelled_before_consume",
+                )
+            if self._is_deadline_expired(cur_deadline):
+                return GovernedDispatchResult(
+                    status=GovernedDispatchStatus.BLOCKED_EXPIRED,
+                    executed=False,
+                    approved=False,
+                    is_error=True,
+                    tool_id=post_defn.tool_id,
+                    skill_class_name=post_defn.skill_class_name,
+                    response_text=(
+                        "Ejecución bloqueada (fail-closed): la propuesta expiró antes de "
+                        "consumir la confirmación."
+                    ),
+                    selection_source="APPROVAL_BLOCKED",
+                    proposal_id=proposal.proposal_id,
+                    session_id=active_session_id,
+                    decision_id=decision.decision_id,
+                    decision_status=decision.status.value,
+                    reason="proposal_expired_before_consume",
+                )
+
             expected_binding = ApprovalRequest.build_runtime_tool_binding(
                 proposal_id=proposal.proposal_id,
                 session_id=active_session_id,
@@ -1169,6 +1546,29 @@ class GovernedToolDispatcher:
                 )
             decision_consumed = True
 
+            if not self._transition_proposal_state(
+                proposal.proposal_id,
+                ProposalReplayState.EXECUTING,
+            ):
+                return GovernedDispatchResult(
+                    status=GovernedDispatchStatus.BLOCKED_RUNTIME,
+                    executed=False,
+                    approved=False,
+                    is_error=True,
+                    tool_id=post_defn.tool_id,
+                    skill_class_name=post_defn.skill_class_name,
+                    response_text=(
+                        "Ejecución abortada (fail-closed): la propuesta fue cancelada "
+                        "o invalidada antes de invocar la herramienta."
+                    ),
+                    selection_source="RUNTIME_LIFECYCLE_BLOCK",
+                    proposal_id=proposal.proposal_id,
+                    session_id=active_session_id,
+                    decision_id=decision.decision_id,
+                    decision_status=decision.status.value,
+                    reason="proposal_cancelled_before_execution",
+                )
+
             return self._execute_verified_skill(
                 runtime=runtime,
                 expected_session_id=active_session_id,
@@ -1185,7 +1585,6 @@ class GovernedToolDispatcher:
         finally:
             with self._lock:
                 self._in_flight_requests.pop(request.request_id, None)
-                self._consumed_or_active_proposals[proposal.proposal_id] = "terminal"
             if not decision_consumed:
                 try:
                     channel.cancel_pending_request(
@@ -1255,6 +1654,48 @@ class GovernedToolDispatcher:
                 reason="session_changed_pre_execution",
             )
 
+        # Revalidación sincronizada inmediatamente previa a invocar `SkillManager`:
+        # leemos estado y deadline bajo `self._lock` sin llamadas externas y evaluamos TTL fuera del lock.
+        replay_state, proposal_deadline = self._read_tracked_proposal_state_and_deadline(proposal_id)
+        if replay_state is not ProposalReplayState.EXECUTING:
+            return GovernedDispatchResult(
+                status=GovernedDispatchStatus.BLOCKED_RUNTIME,
+                executed=False,
+                approved=approved,
+                is_error=True,
+                tool_id=tool_id,
+                skill_class_name=skill_class_name,
+                response_text=(
+                    "Ejecución abortada (fail-closed): la propuesta fue cancelada "
+                    "o invalidada justo antes de ejecutarse."
+                ),
+                selection_source="RUNTIME_LIFECYCLE_BLOCK",
+                proposal_id=proposal_id,
+                session_id=expected_session_id,
+                decision_id=decision_id,
+                decision_status=decision_status,
+                reason="proposal_not_executing_pre_execution",
+            )
+        if self._is_deadline_expired(proposal_deadline):
+            return GovernedDispatchResult(
+                status=GovernedDispatchStatus.BLOCKED_EXPIRED,
+                executed=False,
+                approved=approved,
+                is_error=True,
+                tool_id=tool_id,
+                skill_class_name=skill_class_name,
+                response_text=(
+                    "Ejecución bloqueada (fail-closed): la propuesta expiró (TTL vencido) "
+                    "justo antes de invocar la herramienta."
+                ),
+                selection_source="APPROVAL_BLOCKED",
+                proposal_id=proposal_id,
+                session_id=expected_session_id,
+                decision_id=decision_id,
+                decision_status=decision_status,
+                reason="proposal_expired_before_execution",
+            )
+
         if sfx is not None and hasattr(sfx, "confirm"):
             try:
                 sfx.confirm()
@@ -1272,8 +1713,6 @@ class GovernedToolDispatcher:
                 reply_text = skill_manager.execute_skill(tool_id, **call_args)
                 untrusted_envelope = None
         except Exception as exc:
-            with self._lock:
-                self._consumed_or_active_proposals[proposal_id] = "terminal"
             return GovernedDispatchResult(
                 status=GovernedDispatchStatus.EXECUTION_ERROR,
                 executed=True,
@@ -1291,9 +1730,6 @@ class GovernedToolDispatcher:
                 decision_status=decision_status,
                 reason=f"skill_execution_exception:{type(exc).__name__}",
             )
-
-        with self._lock:
-            self._consumed_or_active_proposals[proposal_id] = "terminal"
 
         clean_reply = reply_text if isinstance(reply_text, str) else str(reply_text)
         failed = _skill_output_indicates_failure(clean_reply)

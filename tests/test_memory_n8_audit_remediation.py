@@ -436,12 +436,13 @@ class TestN83AuditRemediation(unittest.TestCase):
         self.assertNotIn("t_bad_1", [t.task_id for t in fallback_plan.tasks])
 
         # 3) Replanificación asistida con `replan_saw_n8=True` y canario en task_id + metadata.
+        # Usamos `web_extraction` (solo lectura real, sin efecto SYSTEM_STATE) para disparar replan.
         fail_skill = _SimpleSkill(
-            "web_search",
+            "web_extraction",
             lambda **_: (_ for _ in ()).throw(RuntimeError("Fallo simulado para replan")),
-            parameters={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+            parameters={"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
         )
-        sm_rep = _build_isolated_skill_manager(self.export_dir, extra={"web_search": fail_skill})
+        sm_rep = _build_isolated_skill_manager(self.export_dir, extra={"web_extraction": fail_skill})
 
         def _tainted_replan_factory(cur_plan, failed_task, *, untrusted_n8_context=None):
             self.assertIsNotNone(untrusted_n8_context)
@@ -477,10 +478,10 @@ class TestN83AuditRemediation(unittest.TestCase):
                 ),
                 GoalTask(
                     task_id="t2_fail",
-                    title="Buscar falla",
+                    title="Extraer falla",
                     description="Falla controlada",
-                    skill_name="web_search",
-                    skill_params={"query": "valorant"},
+                    skill_name="web_extraction",
+                    skill_params={"url": "https://example.org/valorant"},
                     depends_on=["t1_ok"],
                     risk_category=TaskRiskCategory.LOW_RISK_EXECUTION,
                     max_retries=0,
@@ -2646,10 +2647,10 @@ os._exit(98)
         sm = _build_isolated_skill_manager(
             self.export_dir,
             extra={
-                "web_search": _SimpleSkill(
-                    "web_search",
+                "web_extraction": _SimpleSkill(
+                    "web_extraction",
                     lambda **_k: (_ for _ in ()).throw(RuntimeError(f"Fallo previo a replan {canary}")),
-                    parameters={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                    parameters={"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
                 ),
             },
         )
@@ -2713,8 +2714,8 @@ os._exit(98)
             task_id="t1",
             title="Paso inicial",
             description="Paso que fallará",
-            skill_name="web_search",
-            skill_params={"query": "valorant"},
+            skill_name="web_extraction",
+            skill_params={"url": "https://example.org/valorant"},
             risk_category=TaskRiskCategory.LOW_RISK_EXECUTION,
             max_retries=0,
         )

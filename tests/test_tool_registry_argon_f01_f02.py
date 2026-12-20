@@ -526,15 +526,15 @@ class TestF01MandatoryApprovalBinding(_BaseArgonRemediationTestCase):
         spy.assert_not_called()
         self.assertFalse(out_tampered.exists())
 
-        # Replanificación legítima tras fallo de una tarea previa de bajo riesgo:
-        # la tarea sensible pendiente debe perder su aprobación anterior y exigir re-aprobación.
+        # Replanificación legítima tras fallo de una tarea previa de bajo riesgo (`web_extraction`,
+        # solo lectura real): la tarea sensible pendiente debe perder su aprobación anterior y exigir re-aprobación.
         out_replan = self.export_dir / "after_replan.md"
-        t_search = GoalTask(
+        t_extract = GoalTask(
             task_id="t1_search",
-            title="Buscar datos",
+            title="Extraer datos",
             description="Falla para disparar replan",
-            skill_name="web_search",
-            skill_params={"query": "jarvis"},
+            skill_name="web_extraction",
+            skill_params={"url": "https://example.org"},
             max_retries=0,
         )
         t_export2 = GoalTask(
@@ -548,13 +548,18 @@ class TestF01MandatoryApprovalBinding(_BaseArgonRemediationTestCase):
         )
         plan_rpl = ge.create_goal_and_plan(
             "Investigar estado y exportar documento",
-            custom_tasks=[t_search, t_export2],
+            custom_tasks=[t_extract, t_export2],
         )
         ge.authorize_plan(plan_rpl)
         self.assertTrue(t_export2.approval_granted)
 
-        # Forzamos que `t1_search` falle primero para que `_attempt_replan` modifique el plan antes de `t2_export`.
-        with patch.object(sm.skills["web_search"], "execute", return_value="Error: fallo de red simulado"):
+        # Forzamos que `t1_search` falle primero sin tráfico de red real para que `_attempt_replan`
+        # modifique el plan antes de `t2_export` (WebExtractionSkill expone `execute_with_envelope`).
+        with patch.object(
+            sm.skills["web_extraction"],
+            "execute_with_envelope",
+            return_value=("Error: fallo de red simulado", None, None),
+        ):
             res_rpl = ge.supervisor.execute_plan(plan_rpl, strict_approval=False, enable_replan=True)
 
         self.assertTrue(res_rpl.stopped_for_approval)

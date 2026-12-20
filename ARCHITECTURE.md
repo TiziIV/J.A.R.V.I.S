@@ -83,22 +83,23 @@ J.A.R.V.I.S. (*Just A Rather Very Intelligent System*) está diseñado bajo el p
                                         │
                                         ▼
                   ┌────────────────────────────────────────┐
-                  │   IntentRouter (Function Calling JSON) │
-                  │   ¿La orden requiere herramientas?     │
+                  │  NaturalLanguageCoordinator / Router   │
+                  │  - Prepara PreparedToolDispatch (no    │
+                  │    ejecuta ni concede autorización)    │
                   └─────────┬────────────────────┬─────────┘
                             │                    │
-              [action: "call_tool"]        [action: "chat"]
+              [despacho gobernado]         [action: "chat"]
                             │                    │
                             ▼                    ▼
              ┌────────────────────────┐  ┌────────────────────────┐
-             │     SkillManager       │  │ Cerebro LLM Primario   │
-             │ - system_time          │  │ (Ollama qwen2.5:3b)    │
-             │ - app_launcher         │  │       ó                │
-             │ - system_info          │  │ Fallback Nube          │
-             │ - web_search           │  │ (Google Gemini 2.0)    │
-             │ - windows_skills       │  └───────────┬────────────┘
+             │ GovernedToolDispatcher │  │ Cerebro LLM Primario   │
+             │ + ToolRegistry (SSOT)  │  │ (Ollama qwen2.5:3b)    │
+             │ + ApprovalChannel      │  │       ó                │
+             │   (Voz: fail-closed    │  │ Fallback Nube          │
+             │    en SYSTEM_STATE y   │  │ (Google Gemini 2.0)    │
+             │    DISK_FILES)         │  └───────────┬────────────┘
              └──────────────┬─────────┘              │
-                            │                        │
+                            │ SkillManager / N5      │
                             └───────────┬────────────┘
                                         │ Respuesta generada (str)
                                         ▼
@@ -134,9 +135,27 @@ J.A.R.V.I.S. (*Just A Rather Very Intelligent System*) está diseñado bajo el p
                   └────────────────────────────────────────┘
 ```
 
+> **Nota histórica (v1 vs. flujo vigente N9.1/N9.2):** En el flujo histórico v1, `IntentRouter` derivaba directamente en `SkillManager` sin capa de runtime ni canal de aprobación. Desde N9.1/N9.2 el flujo vigente exige `NaturalLanguageCoordinator` → `GovernedToolDispatcher` + `ToolRegistry` + `RuntimeReadiness` + `ApprovalChannel` (y `ChainOrchestrator` N5 para mutaciones `DISK_FILES` de `file_editor`), bloqueando en modo `--voice` toda operación sensible o mutable sin canal interactivo.
+
 ---
 
 ## 3. Desglose Módulo por Módulo
+
+### 3.0. Frontera de autorización de mutaciones (N5 / N6 / N9.1 / N9.2)
+
+- **`DISK_FILES` — Modificación transaccional de archivos (`file_editor`: `modify`, `backup`, `rollback`, `update_key`):**
+  El único canal de ejecución permitido es `GOVERNED_N5_CHAIN`, bajo la autoridad exclusiva de N5 (`ChainOrchestrator`, `PolicyEngine`, `TransactionManager`, snapshots, verificación post-escritura y rollback). Tanto `GovernedToolDispatcher` (`DIRECT_SKILL`) como `ExecutionSupervisor` (`GOAL_SUPERVISOR`) bloquean cualquier intento de invocar estas operaciones fuera de N5 antes de producir efectos persistentes.
+- **`DISK_FILES` — Exportación documental acotada (`document_export`):**
+  Excluida del catálogo público LLM (`expose_in_llm_catalog=False`), excluida de `IntentRouter` y rechazada tempranamente en `GovernedToolDispatcher` (`DIRECT_SKILL`). Su único canal permitido en `ToolRegistry` es `ExecutionChannel.GOAL_SUPERVISOR` bajo `ExecutionSupervisor` (N6) + `SkillManager.execute_supervised_skill(...)`, exigiendo integridad criptográfica del plan, aprobación explícita vinculada por hash a la tarea (`ApprovalChannel`), verificación de `RuntimeReadiness` (bloqueo si N5 está `BLOCKED`), prohibición de exportar procedencia N8 no verificada y escritura atómica restringida a `allowed_roots`. La supervisión de N6 no concede permisos por sí sola ni sustituye la autoridad transaccional de N5 sobre `file_editor`.
+- **`SYSTEM_STATE`:**
+  Comprende efectos sobre el sistema operativo: abrir aplicaciones (`app_launcher`, con lista blanca exacta normalizada y `shell=False`), abrir navegador (`web_search`, que invoca `webbrowser.open()`), protocolos, volumen, multimedia, portapapeles en escritura y energía. `ToolRegistry` los clasifica (`SENSITIVE_OPERATION`, `requires_approval_by_default=True`); `RuntimeReadiness` comprueba disponibilidad y bloqueos; `GovernedToolDispatcher` exige confirmación humana explícita de un solo uso vía `ApprovalChannel`, vinculada a sesión, propuesta, herramienta y parámetros, con revalidación post-confirmación y rechazo fail-closed en modo voz (`VoiceApprovalChannel`). Ninguno de esos componentes concede permisos por sí solo; modelos, memoria N8 y planes N6 tampoco autorizan acciones.
+- **Consultas web de solo lectura (`web_extraction`):**
+  Permanecen en `MutabilityScope.NONE` / `LOW_RISK_EXECUTION` porque extraen texto estructurado sin abrir el navegador ni modificar estado local; su salida se encapsula como contenido externo no confiable.
+
+### 3.0.1. Ciclo de vida, locks, cierre concurrente y mapa antireplay
+
+- **Locks y concurrencia de `JarvisRuntime`:** `initialize()` ejecuta `startup(...)` y cualquier rollback externo (invalidación de `dispatcher`/`coordinator` y cierre de canales propios) fuera de `self._lock`, sincronizando hilos concurrentes mediante `threading.Event` (`_init_done`). `shutdown()` publica atómicamente `STOPPING` y revoca `_session_id`/`_proposal_secret` bajo `self._lock`, ejecuta la invalidación externa y cierre de canal propio fuera de `self._lock`, publica `STOPPED` y señaliza `_shutdown_event` en `finally:`; cualquier invocador concurrente espera en `_shutdown_event` hasta la finalización real en `STOPPED` (con guardia de reentrada en el mismo hilo). El despachador nunca consulta propiedades bloqueantes del runtime sosteniendo su propio lock, eliminando estructuralmente el ciclo AB-BA `Runtime._lock ↔ Dispatcher._lock`.
+- **Ciclo de vida antireplay en `GovernedToolDispatcher`:** cada propuesta transita de forma concurrente y validada por estados explícitos `ProposalReplayState`: activos en curso (`PROCESSING`, `PENDING_APPROVAL`, `EXECUTING`) y terminales (`REJECTED`, `CANCELLED`, `COMPLETED`). Un bloque `try ... finally` único garantiza que ningún retorno temprano, bloqueo de validación, rechazo humano, invalidación de sesión o excepción deje una propuesta atrapada en estado activo. Las entradas activas nunca se purgan; las entradas terminales conservan protección antireplay durante toda su vigencia TTL y solo se purgan al vencer (`now > deadline`). Cuando el mapa alcanza `_MAX_TRACKED_PROPOSALS` (2048) con entradas activas o vigentes, rechaza nuevas propuestas en modo fail-closed sin expulsar entradas protegidas.
 
 ### 3.1. Detección Manos Libres (`src/audio/wake_word.py`)
 - **Tecnología:** `openwakeword` ejecutado localmente con ONNX Runtime.
@@ -175,7 +194,7 @@ J.A.R.V.I.S. (*Just A Rather Very Intelligent System*) está diseñado bajo el p
   1. `TimeSkill`: Fecha y hora natural en español.
   2. `AppLauncherSkill`: Lista blanca de ejecutables seguros (Notepad, Calc, Code, Navegadores).
   3. `SystemInfoSkill`: Diagnóstico en tiempo real de CPU y memoria RAM con `psutil`.
-  4. `WebSearchSkill`: Búsquedas en Google y YouTube sin APIs externas mediante `webbrowser`.
+  4. `WebSearchSkill`: Búsquedas en Google y YouTube sin APIs externas mediante `webbrowser.open`. Clasificada como `SENSITIVE_OPERATION` / `MutabilityScope.SYSTEM_STATE` con `requires_approval_by_default=True`: exige confirmación humana explícita en consola y se bloquea en modo voz sin canal interactivo *(históricamente catalogada como solo lectura en v1)*.
   5. `VolumeControlSkill`: Subir, bajar y mutear audio mediante teclas virtuales de Windows (`ctypes`).
   6. `MediaControlSkill`: Play, pause, skip y prev en reproductores de Windows.
   7. `ClipboardSkill`: Lectura y escritura en el portapapeles nativo de Windows.

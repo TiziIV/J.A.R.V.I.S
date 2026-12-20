@@ -287,31 +287,32 @@ class BrainManager:
     @property
     def runtime(self) -> Optional[Any]:
         """Devuelve la instancia activa de `JarvisRuntime` vinculada a este `BrainManager`."""
-        return self._runtime
+        return getattr(self, "_runtime", None)
 
     def attach_runtime(self, runtime: Optional[Any]) -> None:
         """Vincula `JarvisRuntime` como autoridad de ciclo de vida y sesión, re-sincronizando componentes NL."""
-        previous = self._runtime
+        previous = getattr(self, "_runtime", None)
         self._runtime = runtime
         if runtime is not previous:
             self._default_ephemeral_goal_engine = None
-            if self._nl_coordinator_auto:
+            if getattr(self, "_nl_coordinator_auto", True):
                 self._nl_coordinator = None
                 self._nl_coordinator_bound_runtime = None
-            if self._tool_dispatcher_auto:
+            if getattr(self, "_tool_dispatcher_auto", True):
                 self._tool_dispatcher = None
                 self._tool_dispatcher_bound_runtime = None
 
     def detach_runtime(self, runtime: Optional[Any] = None) -> None:
         """Desvincula `JarvisRuntime` al cerrar una sesión acotada si coincide con la instancia activa."""
-        if runtime is not None and self._runtime is not runtime:
+        current = getattr(self, "_runtime", None)
+        if runtime is not None and current is not runtime:
             return
         self._runtime = None
         self._default_ephemeral_goal_engine = None
-        if self._nl_coordinator_auto:
+        if getattr(self, "_nl_coordinator_auto", True):
             self._nl_coordinator = None
             self._nl_coordinator_bound_runtime = None
-        if self._tool_dispatcher_auto:
+        if getattr(self, "_tool_dispatcher_auto", True):
             self._tool_dispatcher = None
             self._tool_dispatcher_bound_runtime = None
 
@@ -341,7 +342,7 @@ class BrainManager:
             self._external_is_private_mode_fn = is_private_mode_fn
         if allow_history_in_private_fn is not None:
             self._external_allow_history_fn = allow_history_in_private_fn
-        if self._nl_coordinator_auto:
+        if getattr(self, "_nl_coordinator_auto", True):
             self._nl_coordinator = None
 
     def clear_nl_subsystems(self) -> None:
@@ -351,12 +352,13 @@ class BrainManager:
         self._memory_engine_provider = None
         self._external_is_private_mode_fn = None
         self._external_allow_history_fn = None
-        if self._nl_coordinator is not None and hasattr(self._nl_coordinator, "clear_pending_clarification"):
+        coord = getattr(self, "_nl_coordinator", None)
+        if coord is not None and hasattr(coord, "clear_pending_clarification"):
             try:
-                self._nl_coordinator.clear_pending_clarification()
+                coord.clear_pending_clarification()
             except Exception:
                 pass
-        if self._nl_coordinator_auto:
+        if getattr(self, "_nl_coordinator_auto", True):
             self._nl_coordinator = None
 
     def _has_nl_context_or_goal_configured(self) -> bool:

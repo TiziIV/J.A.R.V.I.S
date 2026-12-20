@@ -529,10 +529,11 @@ class N8CaptureContractsAdaptersAndRollbackTests(unittest.TestCase):
 
     def test_n6_adapter_completed_partial_and_untrusted_rejection(self) -> None:
         """Valida captura en COMPLETED/PARTIAL real y rechazo de internal_synthesis, LLM y evidencia ajena."""
+        # Usamos `web_extraction` (solo lectura real) para simular el paso fallido sin pausa por aprobación.
         sm = _build_skill_manager(
             {
-                "web_search": _TestSkill(
-                    "web_search",
+                "web_extraction": _TestSkill(
+                    "web_extraction",
                     lambda **_: (_ for _ in ()).throw(RuntimeError("Fallo simulado de skill")),
                 )
             }
@@ -612,8 +613,8 @@ class N8CaptureContractsAdaptersAndRollbackTests(unittest.TestCase):
                     task_id="t_fail",
                     title="Paso que falla",
                     description="Falla controlada",
-                    skill_name="web_search",
-                    skill_params={"query": "fallo"},
+                    skill_name="web_extraction",
+                    skill_params={"url": "https://example.org/fallo"},
                     risk_category=TaskRiskCategory.LOW_RISK_EXECUTION,
                     max_retries=0,
                 ),
@@ -1158,8 +1159,8 @@ class N8CaptureContractsAdaptersAndRollbackTests(unittest.TestCase):
         sm = _build_skill_manager(
             {
                 "file_editor": fe,
-                "web_search": _TestSkill(
-                    "web_search",
+                "web_extraction": _TestSkill(
+                    "web_extraction",
                     lambda **_: (_ for _ in ()).throw(RuntimeError("Error esperado parcial")),
                 ),
             }
@@ -1187,8 +1188,8 @@ class N8CaptureContractsAdaptersAndRollbackTests(unittest.TestCase):
                     task_id="t2_err",
                     title="Paso roto",
                     description="Falla controlada",
-                    skill_name="web_search",
-                    skill_params={"query": "fallo_parcial"},
+                    skill_name="web_extraction",
+                    skill_params={"url": "https://example.org/fallo_parcial"},
                     risk_category=TaskRiskCategory.LOW_RISK_EXECUTION,
                     max_retries=0,
                 ),

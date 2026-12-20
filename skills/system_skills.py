@@ -2,6 +2,7 @@ import os
 import subprocess
 import urllib.parse
 import webbrowser
+import unicodedata
 from datetime import datetime
 import psutil
 from skills.base_skill import BaseSkill
@@ -71,19 +72,15 @@ class AppLauncherSkill(BaseSkill):
         )
         
         # Diccionario seguro (Whitelist): mapea nombres comunes normalizados a sus ejecutables o comandos reales en Windows
+        # Cada clave es un nombre/alias permitido y cada valor son argumentos
+        # separados para shell=False; nunca se admiten comandos libres.
         self.safe_apps = {
-            "bloc de notas": "notepad.exe",
-            "notepad": "notepad.exe",
-            "calculadora": "calc.exe",
-            "calc": "calc.exe",
-            "visual studio code": "code",
-            "vs code": "code",
-            "code": "code",
-            "navegador": "start msedge",
-            "edge": "start msedge",
-            "chrome": "start chrome",
-            "explorador": "explorer.exe",
-            "paint": "mspaint.exe"
+            "bloc de notas": ("notepad.exe",), "notepad": ("notepad.exe",),
+            "calculadora": ("calc.exe",), "calc": ("calc.exe",),
+            "visual studio code": ("code",), "vs code": ("code",), "code": ("code",),
+            "navegador": ("msedge.exe",), "edge": ("msedge.exe",),
+            "chrome": ("chrome.exe",), "explorador": ("explorer.exe",),
+            "paint": ("mspaint.exe",),
         }
 
     def execute(self, **kwargs) -> str:
@@ -98,7 +95,7 @@ class AppLauncherSkill(BaseSkill):
         if not isinstance(raw_app, str):
             app_name = ""
         else:
-            app_name = raw_app.lower().strip()
+            app_name = unicodedata.normalize("NFKC", raw_app).strip().casefold()
         
         if not app_name:
             return "Por favor especifique qué aplicación desea abrir, señor."
@@ -107,22 +104,20 @@ class AppLauncherSkill(BaseSkill):
         matched_command = None
         matched_display_name = app_name
 
-        for key, cmd in self.safe_apps.items():
-            if key in app_name or app_name in key:
-                matched_command = cmd
-                matched_display_name = key
-                break
+        normalized_apps = {
+            unicodedata.normalize("NFKC", key).strip().casefold(): (key, args)
+            for key, args in self.safe_apps.items()
+        }
+        match = normalized_apps.get(app_name)
+        if match is not None:
+            matched_display_name, matched_command = match
 
         if not matched_command:
             return f"Lo siento señor, no tengo registrada la aplicación '{app_name}' en mi lista de programas seguros."
 
         try:
             # Ejecutamos el comando de forma segura en segundo plano en Windows
-            if matched_command.startswith("start "):
-                actual_cmd = matched_command.replace("start ", "")
-                subprocess.Popen(f"start {actual_cmd}", shell=True)
-            else:
-                subprocess.Popen(matched_command, shell=True)
+            subprocess.Popen(list(matched_command), shell=False)
 
             return f"Abriendo {matched_display_name}, señor."
             

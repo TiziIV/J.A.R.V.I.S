@@ -558,7 +558,7 @@ class N8ConsultativeIntegrationAndPrivacyTests(unittest.TestCase):
             ]
 
         sm_fail = _build_skill_manager(
-            {"web_search": _TestSkill("web_search", lambda **_: (_ for _ in ()).throw(RuntimeError("Fallo temporal")))}
+            {"web_extraction": _TestSkill("web_extraction", lambda **_: (_ for _ in ()).throw(RuntimeError("Fallo temporal")))}
         )
         eng_replan = GoalEngine(
             skill_manager=sm_fail,
@@ -572,10 +572,10 @@ class N8ConsultativeIntegrationAndPrivacyTests(unittest.TestCase):
             custom_tasks=[
                 GoalTask(
                     task_id="t_fail_web",
-                    title="Buscar Valorant",
-                    description="Paso web",
-                    skill_name="web_search",
-                    skill_params={"query": "valorant"},
+                    title="Extraer Valorant",
+                    description="Paso web de solo lectura",
+                    skill_name="web_extraction",
+                    skill_params={"url": "https://example.org/valorant"},
                     max_retries=0,
                 )
             ],

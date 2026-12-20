@@ -550,7 +550,8 @@ def _build_core_tool_definitions() -> tuple[ToolDefinition, ...]:
             expose_in_llm_catalog=True,
             requires_approval_by_default=False,
         ),
-        # 4. WebSearchSkill ('web_search') — apertura controlada de búsqueda en navegador.
+        # 4. WebSearchSkill ('web_search') — abrir el navegador es un efecto externo
+        # y requiere aprobación humana explícita aunque la consulta sea de lectura.
         ToolDefinition(
             tool_id="web_search",
             skill_class_name="WebSearchSkill",
@@ -573,14 +574,14 @@ def _build_core_tool_definitions() -> tuple[ToolDefinition, ...]:
                 },
                 "required": ["query"],
             },
-            default_risk=ToolRiskLevel.LOW_RISK_EXECUTION,
-            default_mutability=MutabilityScope.NONE,
+            default_risk=ToolRiskLevel.SENSITIVE_OPERATION,
+            default_mutability=MutabilityScope.SYSTEM_STATE,
             default_channels=direct_and_goal,
             requires_network=True,
             trust_boundary=TrustBoundary.TRUSTED_LOCAL,
             allow_additional_properties=False,
             expose_in_llm_catalog=True,
-            requires_approval_by_default=False,
+            requires_approval_by_default=True,
         ),
         # 5. StarkProtocolSkill ('activate_protocol') — protocolos compuestos con alias de parámetro.
         ToolDefinition(
