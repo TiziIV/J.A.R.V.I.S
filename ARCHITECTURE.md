@@ -157,6 +157,30 @@ J.A.R.V.I.S. (*Just A Rather Very Intelligent System*) está diseñado bajo el p
 - **Locks y concurrencia de `JarvisRuntime`:** `initialize()` ejecuta `startup(...)` y cualquier rollback externo (invalidación de `dispatcher`/`coordinator` y cierre de canales propios) fuera de `self._lock`, sincronizando hilos concurrentes mediante `threading.Event` (`_init_done`). `shutdown()` publica atómicamente `STOPPING` y revoca `_session_id`/`_proposal_secret` bajo `self._lock`, ejecuta la invalidación externa y cierre de canal propio fuera de `self._lock`, publica `STOPPED` y señaliza `_shutdown_event` en `finally:`; cualquier invocador concurrente espera en `_shutdown_event` hasta la finalización real en `STOPPED` (con guardia de reentrada en el mismo hilo). El despachador nunca consulta propiedades bloqueantes del runtime sosteniendo su propio lock, eliminando estructuralmente el ciclo AB-BA `Runtime._lock ↔ Dispatcher._lock`.
 - **Ciclo de vida antireplay en `GovernedToolDispatcher`:** cada propuesta transita de forma concurrente y validada por estados explícitos `ProposalReplayState`: activos en curso (`PROCESSING`, `PENDING_APPROVAL`, `EXECUTING`) y terminales (`REJECTED`, `CANCELLED`, `COMPLETED`). Un bloque `try ... finally` único garantiza que ningún retorno temprano, bloqueo de validación, rechazo humano, invalidación de sesión o excepción deje una propuesta atrapada en estado activo. Las entradas activas nunca se purgan; las entradas terminales conservan protección antireplay durante toda su vigencia TTL y solo se purgan al vencer (`now > deadline`). Cuando el mapa alcanza `_MAX_TRACKED_PROPOSALS` (2048) con entradas activas o vigentes, rechaza nuevas propuestas en modo fail-closed sin expulsar entradas protegidas.
 
+### 3.0.2. Integración End-to-End de Lenguaje Natural y Paridad Consola/Voz (N9.2 — Cerrada)
+
+El flujo completo validado en N9.2 conecta ambos puntos de entrada (`main.run_console_session` y `main.run_voice_session`) a la misma canalización de lenguaje natural sin rutas de ejecución paralelas:
+
+```text
+Entrada (Consola / Voz)
+  └─► BrainManager.process_turn()
+        ├─► Comandos explícitos (/goal, /context, /memory, /privado, /limpiar, ...) [preservados]
+        └─► NaturalLanguageCoordinator.coordinate() [capa declarativa: authorized=False, action_executed=False]
+              ├─► Conversación normal ──► LLM primario (Ollama) / respaldo (Gemini) sin crear Goal ni invocar skills
+              ├─► Observación de estado (N7) ──► ContextAwarenessEngine (solo lectura; apps, procesos/recursos, GPU/almacenamiento)
+              ├─► Memoria histórica (N8) ──► ExperienceEngine (consultiva, etiquetada como dato no confiable)
+              ├─► Objetivo complejo / modificación (N6) ──► GoalUnderstanding + GoalEngine (use_ai=False por defecto; planifica sin ejecutar; exige aclaración ante deícticos ambiguos)
+              └─► Herramienta puntual ──► PreparedToolDispatch (firmado por sesión) ──► GovernedToolDispatcher
+                    ├─► LOW_RISK / NONE (ej. system_time, system_info) ──► Validación ToolRegistry + Readiness ──► SkillManager
+                    ├─► SENSITIVE / SYSTEM_STATE (ej. app_launcher, web_search) ──► ApprovalChannel (consola interactiva; voz = fail-closed) + revalidación TOCTOU/TTL ──► SkillManager
+                    ├─► GOAL_SUPERVISOR (document_export) ──► Bloqueado en DIRECT_SKILL; reservado a ExecutionSupervisor (N6)
+                    └─► GOVERNED_N5_CHAIN (file_editor mutante) ──► Bloqueado en DIRECT_SKILL; reservado exclusivamente a ChainOrchestrator + PolicyEngine + TransactionManager (N5)
+```
+
+- **Paridad consola vs. voz:** ambos canales comparten `BrainManager`, `NaturalLanguageCoordinator` y `GovernedToolDispatcher`; el modo consola (`enable_tts=False`) no importa módulos pesados de audio (`faster_whisper`, `openwakeword`, `src.audio.recorder/stt/wake_word`), y el modo voz (`run_voice_session`) impone `VoiceApprovalChannel` (fail-closed) junto con limpieza idempotente `_cleanup_voice_session()` tanto ante fallos de inicialización de hardware como en salida normal.
+- **Fail-closed ante corrupción de infraestructura:** si `SkillManager` posee un `ToolRegistry` corrupto o no válido frente a una herramienta pública del catálogo base, `NaturalLanguageCoordinator` falla cerrado (`FAILED`, `reason="invalid_tool_registry"`) sin delegar silenciosamente al LLM.
+- **Límites vigentes al cierre de N9.2:** el ciclo autónomo Observe → Plan → Execute → Verify → Reevaluate corresponde a **N9.3**; la investigación web autónoma sin URL explícita no se simula; y la validación de micrófono/altavoces físicos permanece sujeta a prueba manual en hardware real (la suite E2E valida el modo voz con dobles controlados).
+
 ### 3.1. Detección Manos Libres (`src/audio/wake_word.py`)
 - **Tecnología:** `openwakeword` ejecutado localmente con ONNX Runtime.
 - **Funcionamiento:** Escucha fragmentos de 1280 muestras (80 ms a 16 kHz). Si el puntaje sobrepasa `0.35`, emite un pulso sonoro mediante `winsound.Beep(950, 120)` para que el usuario sepa que tiene la atención del asistente sin necesidad de una locución repetitiva como "¿Sí, señor?".

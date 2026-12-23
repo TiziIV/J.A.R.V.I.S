@@ -182,9 +182,9 @@ _ACTIONABLE_BYPASS_VERBS_RE: re.Pattern[str] = re.compile(
 _DEICTIC_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:este|esta|ese|esa|aquel|aquella)\s+"
-        r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|proceso|ventana)\b"
+        r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|proceso|ventana|objetivo|meta)\b"
     ),
-    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion)\s+anterior\b"),
+    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion|objetivo)\s+anterior\b"),
     re.compile(
         r"\b(?:usa|usar|aplica|aplicar|carga|cargar|pone|poner|modifica|modificar|cambia|cambiar)\b.*\b"
         r"(?:la\s+configuracion|el\s+ajuste|el\s+perfil|lo)\s+que\s+(?:te\s+)?(?:pedi|guardaste|usamos|hicimos)\b"
@@ -252,7 +252,14 @@ _N7_APP_QUERY_RE: re.Pattern[str] = re.compile(
 
 _N7_PROCESS_QUERY_RE: re.Pattern[str] = re.compile(
     r"\b(?:fijate|fija|decime|dime|mostrame|muestrame|muestra|mira|consulta|lista|listame|"
-    r"enumera|cuales\s+son|que)\b.*\bprocesos\s+(?:activos?|abiertos?|corriendo|en\s+ejecucion)\b"
+    r"enumera|cuales\s+son|que)\b.*\bprocesos\s+"
+    r"(?:activos?|abiertos?|corriendo|en\s+ejecucion|"
+    r"(?:que\s+)?(?:estan\s+)?(?:consumiendo|usando|utilizando|gastando|ocupando)\s+"
+    r"(?:mas\s+)?(?:recursos|cpu|ram|memoria|gpu))\b"
+)
+
+_N7_PROCESS_RESOURCE_HINT_RE: re.Pattern[str] = re.compile(
+    r"\b(?:consumiendo|usando|utilizando|gastando|ocupando)\s+(?:mas\s+)?(?:recursos|cpu|ram|memoria|gpu)\b"
 )
 
 _N7_STORAGE_QUERY_RE: re.Pattern[str] = re.compile(
@@ -273,7 +280,12 @@ _N7_MUTATION_GUARD_RE: re.Pattern[str] = re.compile(
 # Consultas históricas y consultivas hacia memoria a largo plazo N8 (estrictamente solo lectura).
 _N8_HISTORY_QUERY_RE: re.Pattern[str] = re.compile(
     r"\b(?:recorda(?:me|s)?|recuerdas|acordas|te\s+acordas|consulta(?:r)?\s+(?:en\s+)?(?:tu\s+|mi\s+|la\s+)?memoria|"
-    r"que\s+(?:preferencias?|experiencias?|decisiones?|recuerdos?)\s+(?:tenes|tienes|hay|guardaste|registraste|tengo\s+(?:guardad[oa]s?|registrad[oa]s?))|"
+    r"que\s+(?:preferencias?|experiencias?|decision(?:es)?|recuerdos?)\s+"
+    r"(?:tenes|tienes|hay|guardaste|registraste|tengo\s+(?:guardad[oa]s?|registrad[oa]s?)|"
+    r"habiamos\s+(?:tomado|acordado|elegido|definido)|(?:tomamos|acordamos|elegimos|definimos)\s+(?:antes|anteriormente|la\s+ultima\s+vez))|"
+    r"que\s+informacion\s+(?:tenes|tienes|guardaste|registraste|conservas|recordas)\s+"
+    r"(?:guardada\s+|registrada\s+)?(?:sobre|acerca\s+de|de)\s+(?:mi|mis)\s+"
+    r"(?:proyectos?|preferencias?|decisiones?|experiencias?|configuraciones?|ajustes?|objetivos?|equipo|pc)|"
     r"que\s+(?:optimizaciones?|cambios?|ajustes?|configuraciones?)\s+(?:hicimos|aplicamos|probamos|guardaste)\s+(?:antes|anteriormente|la\s+ultima\s+vez)|"
     r"experiencias?\s+(?:previas?|anteriores|pasadas|historicas)|historial\s+de\s+(?:experiencias|preferencias|decisiones))\b"
 )
@@ -1018,13 +1030,18 @@ class IntentRouter:
                     authorized=False,
                 )
             if _N7_PROCESS_QUERY_RE.search(core):
+                proc_topics = (
+                    ("processes", "resources")
+                    if _N7_PROCESS_RESOURCE_HINT_RE.search(core)
+                    else ("processes",)
+                )
                 return DeterministicIntentResult(
                     category=DeterministicIntentCategory.QUERY_N7_STATE,
                     normalized_text=norm,
                     core_text=core,
                     matched_rule="n7_active_processes",
                     is_read_only=True,
-                    n7_topics=("processes",),
+                    n7_topics=proc_topics,
                     authorized=False,
                 )
             if _N7_STORAGE_QUERY_RE.search(core):

@@ -130,13 +130,13 @@ _AMBIGUOUS_EXACT: frozenset[str] = frozenset(
     }
 )
 
-# Expresiones deícticas que refieren a un programa, juego o archivo sin identificarlo.
+# Expresiones deícticas que refieren a un programa, juego, objetivo o archivo sin identificarlo.
 _UNRESOLVED_DEICTIC_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:este|esta|ese|esa|aquel|aquella)\s+"
-        r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|proceso|ventana)\b"
+        r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|proceso|ventana|objetivo|meta)\b"
     ),
-    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion)\s+anterior\b"),
+    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion|objetivo)\s+anterior\b"),
 )
 
 _DEICTIC_TARGET_VERB_RE: re.Pattern[str] = re.compile(

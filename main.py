@@ -1286,6 +1286,56 @@ def run_voice_session(
     brain_manager.approval_channel = active_voice_approval_channel
 
     voice_context_engine: Any = None
+    wake_detector: Any = None
+    tts: Any = None
+    tray: Any = None
+    voice_cleaned_up: bool = False
+
+    def _cleanup_voice_session() -> None:
+        """Garantiza cierre idempotente del runtime, subsistemas NL y recursos de audio ante cualquier fallo."""
+        nonlocal voice_cleaned_up
+        if voice_cleaned_up:
+            return
+        voice_cleaned_up = True
+
+        eng_voice = getattr(brain_manager, "memory_engine", None)
+        if eng_voice is not None and hasattr(eng_voice, "has_pending_rollback_invalidations"):
+            try:
+                if eng_voice.has_pending_rollback_invalidations():
+                    if getattr(memory, "is_private_mode", False):
+                        memory.exit_private_mode()
+                    eng_voice.set_private_mode(enabled=False, allow_history=True)
+                    eng_voice.flush_pending_rollback_invalidations()
+            except Exception:
+                pass
+        if wake_detector is not None:
+            try:
+                wake_detector.stop()
+            except Exception:
+                pass
+        if tts is not None:
+            try:
+                tts.close()
+            except Exception:
+                pass
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        clr_voice_nl_fn = getattr(brain_manager, "clear_nl_subsystems", None)
+        if callable(clr_voice_nl_fn):
+            try:
+                clr_voice_nl_fn()
+            except Exception:
+                pass
+        if scoped_voice_runtime is not None:
+            try:
+                scoped_voice_runtime.shutdown()
+            finally:
+                det_voice_rt_fn = getattr(brain_manager, "detach_runtime", None)
+                if callable(det_voice_rt_fn):
+                    det_voice_rt_fn(scoped_voice_runtime)
 
     def _ensure_voice_context_engine() -> Any:
         nonlocal voice_context_engine
@@ -1295,45 +1345,55 @@ def run_voice_session(
             voice_context_engine = ContextAwarenessEngine()
         return voice_context_engine
 
-    cfg_voice_nl_fn = getattr(brain_manager, "configure_nl_subsystems", None)
-    if callable(cfg_voice_nl_fn):
-        cfg_voice_nl_fn(
-            context_engine_provider=_ensure_voice_context_engine,
-            memory_engine_provider=lambda: (
-                None
-                if active_readiness.n8_status in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}
-                else getattr(brain_manager, "memory_engine", None)
-            ),
-        )
-
-    startup_notice = active_readiness.format_startup_notice()
-    if startup_notice:
-        print(startup_notice)
-
-    wake_detector = WakeWordDetector(threshold=WAKE_WORD_THRESHOLD)
-    recorder = AudioRecorder(sample_rate=16000)
-    stt = SpeechToText()
-    tts = TextToSpeech()
-    sfx = SoundFX(enabled=SFX_ENABLED)
-    voice_effective_db = db_path or active_readiness.n8.db_path
-    voice_effective_jdir = journal_dir or active_readiness.n5.journal_dir
-    if active_readiness.n8_status not in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}:
-        attach_existing_memory_engine(
-            brain_manager,
-            db_path=voice_effective_db,
-            journal_dir=voice_effective_jdir,
-        )
-
-    # System Tray reactivo con callback de limpieza de memoria
-    def on_tray_clear_memory() -> None:
-        memory.clear()
-        logger.info("[Tray] Memoria conversacional reseteada por el usuario.")
-
-    tray = JarvisTray(on_clear_memory=on_tray_clear_memory)
     try:
-        tray.start()
-    except Exception as tray_error:
-        logger.warning(f"No se pudo iniciar el System Tray: {tray_error}")
+        cfg_voice_nl_fn = getattr(brain_manager, "configure_nl_subsystems", None)
+        if callable(cfg_voice_nl_fn):
+            cfg_voice_nl_fn(
+                context_engine_provider=_ensure_voice_context_engine,
+                memory_engine_provider=lambda: (
+                    None
+                    if active_readiness.n8_status in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}
+                    else getattr(brain_manager, "memory_engine", None)
+                ),
+            )
+
+        startup_notice = active_readiness.format_startup_notice()
+        if startup_notice:
+            print(startup_notice)
+
+        wake_detector = WakeWordDetector(threshold=WAKE_WORD_THRESHOLD)
+        recorder = AudioRecorder(sample_rate=16000)
+        stt = SpeechToText()
+        tts = TextToSpeech()
+        sfx = SoundFX(enabled=SFX_ENABLED)
+        voice_effective_db = db_path or active_readiness.n8.db_path
+        voice_effective_jdir = journal_dir or active_readiness.n5.journal_dir
+        if active_readiness.n8_status not in {SubsystemReadiness.BLOCKED, SubsystemReadiness.DEGRADED}:
+            attach_existing_memory_engine(
+                brain_manager,
+                db_path=voice_effective_db,
+                journal_dir=voice_effective_jdir,
+            )
+
+        # System Tray reactivo con callback de limpieza de memoria
+        def on_tray_clear_memory() -> None:
+            memory.clear()
+            nl_coord = getattr(brain_manager, "_nl_coordinator", None)
+            if nl_coord is not None and hasattr(nl_coord, "clear_pending_clarification"):
+                try:
+                    nl_coord.clear_pending_clarification()
+                except Exception:
+                    pass
+            logger.info("[Tray] Memoria conversacional reseteada por el usuario.")
+
+        tray = JarvisTray(on_clear_memory=on_tray_clear_memory)
+        try:
+            tray.start()
+        except Exception as tray_error:
+            logger.warning(f"No se pudo iniciar el System Tray: {tray_error}")
+    except BaseException:
+        _cleanup_voice_session()
+        raise
 
     # Mantenemos compatibilidad con el IntentRouter clásico para las órdenes habladas ambiguas
     intent_router = brain_manager.intent_router
@@ -1439,32 +1499,7 @@ def run_voice_session(
             pass
 
     finally:
-        eng_voice = getattr(brain_manager, "memory_engine", None)
-        if eng_voice is not None and hasattr(eng_voice, "has_pending_rollback_invalidations"):
-            try:
-                if eng_voice.has_pending_rollback_invalidations():
-                    if getattr(memory, "is_private_mode", False):
-                        memory.exit_private_mode()
-                    eng_voice.set_private_mode(enabled=False, allow_history=True)
-                    eng_voice.flush_pending_rollback_invalidations()
-            except Exception:
-                pass
-        wake_detector.stop()
-        tts.close()
-        try:
-            tray.stop()
-        except Exception:
-            pass
-        clr_voice_nl_fn = getattr(brain_manager, "clear_nl_subsystems", None)
-        if callable(clr_voice_nl_fn):
-            clr_voice_nl_fn()
-        if scoped_voice_runtime is not None:
-            try:
-                scoped_voice_runtime.shutdown()
-            finally:
-                det_voice_rt_fn = getattr(brain_manager, "detach_runtime", None)
-                if callable(det_voice_rt_fn):
-                    det_voice_rt_fn(scoped_voice_runtime)
+        _cleanup_voice_session()
 
     print("\n=== Sesión de J.A.R.V.I.S. finalizada correctamente ===")
 

@@ -456,6 +456,7 @@ class NaturalLanguageCoordinator:
             else _resolve_default_proposal_ttl_seconds()
         )
         self._pending_clarification_prompt: Optional[str] = None
+        self._last_goal_engine: Optional["GoalEngine"] = None
         self._lock: threading.RLock = threading.RLock()
         self._ephemeral_session_id: str = f"coordsess_{secrets.token_hex(12)}"
         self._ephemeral_signing_key: bytes = secrets.token_bytes(32)
@@ -463,24 +464,40 @@ class NaturalLanguageCoordinator:
         if self._runtime is not None and isinstance(self._runtime, JarvisRuntime):
             self._runtime.nl_coordinator = self
 
+    def _active_goal_engine_without_lazy_init(self) -> Optional["GoalEngine"]:
+        """Retorna el `GoalEngine` ya instanciado sin disparar carga diferida innecesaria."""
+        return self._goal_engine if self._goal_engine is not None else self._last_goal_engine
+
     @property
     def has_pending_goal_clarification(self) -> bool:
         """Indica si existe una aclaración de objetivo N6 o referencia deíctica pendiente."""
         with self._lock:
             if self._pending_clarification_prompt is not None:
                 return True
-            ge = self._goal_engine
+            ge = self._active_goal_engine_without_lazy_init()
             return bool(ge is not None and getattr(ge, "_pending_clarification_goal", None) is not None)
 
     def clear_pending_clarification(self) -> None:
-        """Descarta cualquier contexto temporal de aclaración pendiente."""
+        """Descarta cualquier contexto temporal de aclaración pendiente (coordinador y GoalEngine)."""
         with self._lock:
             self._pending_clarification_prompt = None
+            ge = self._active_goal_engine_without_lazy_init()
+            if ge is not None and hasattr(ge, "_pending_clarification_goal"):
+                try:
+                    setattr(ge, "_pending_clarification_goal", None)
+                except Exception:
+                    pass
 
     def clear_session_state(self) -> None:
         """Invalida estados temporales y propuestas emitidas al cerrar o reiniciar la sesión."""
         with self._lock:
             self._pending_clarification_prompt = None
+            ge = self._active_goal_engine_without_lazy_init()
+            if ge is not None and hasattr(ge, "_pending_clarification_goal"):
+                try:
+                    setattr(ge, "_pending_clarification_goal", None)
+                except Exception:
+                    pass
             self._issued_proposals.clear()
             self._ephemeral_session_id = f"coordsess_{secrets.token_hex(12)}"
             self._ephemeral_signing_key = secrets.token_bytes(32)
@@ -518,9 +535,13 @@ class NaturalLanguageCoordinator:
 
     def _resolve_goal_engine(self) -> Optional["GoalEngine"]:
         if self._goal_engine is not None:
+            self._last_goal_engine = self._goal_engine
             return self._goal_engine
         if self._goal_engine_provider is not None:
-            return self._goal_engine_provider()
+            resolved = self._goal_engine_provider()
+            if resolved is not None:
+                self._last_goal_engine = resolved
+            return resolved
         return None
 
     def _resolve_session_provenance(self) -> tuple[bool, str, bytes, Optional[str]]:
@@ -749,6 +770,25 @@ class NaturalLanguageCoordinator:
             return None
         registry = self._resolve_tool_registry()
         if not isinstance(registry, ToolRegistry):
+            # Si el ToolRegistry efectivo está corrupto, detectamos si la entrada apunta a una
+            # herramienta pública core para bloquear fail-closed en lugar de delegar al LLM.
+            default_reg = ToolRegistry.default_core_registry()
+            corrupt_probe = IntentRouter(
+                llm=None,  # type: ignore[arg-type]
+                tools=default_reg.export_tools_schema(),
+                registry=default_reg,
+            )
+            matched_corrupt = corrupt_probe.detect_local_skill(raw_input)
+            if isinstance(matched_corrupt, Mapping) and matched_corrupt.get("action") == "call_tool":
+                return CoordinationResult(
+                    intent_kind=CoordinationRouteKind.DIRECT_ACTION,
+                    status=CoordinationStatus.FAILED,
+                    raw_input=raw_input,
+                    normalized_text=det.normalized_text,
+                    response_text="Despacho bloqueado (fail-closed): ToolRegistry inválido.",
+                    reason="invalid_tool_registry",
+                    deterministic_intent=det,
+                )
             return None
         skills_map = getattr(self._skill_manager, "skills", None)
         if not isinstance(skills_map, Mapping):
