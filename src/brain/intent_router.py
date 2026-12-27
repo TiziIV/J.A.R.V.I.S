@@ -184,7 +184,8 @@ _DEICTIC_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:este|esta|ese|esa|aquel|aquella)\s+"
         r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|proceso|ventana|objetivo|meta)\b"
     ),
-    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion|objetivo)\s+anterior\b"),
+    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion|objetivo|meta)\s+anterior\b"),
+    re.compile(r"\b(?:eso\s+mismo|lo\s+mismo|lo\s+anterior|ese\s+mismo|esa\s+misma)\b"),
     re.compile(
         r"\b(?:usa|usar|aplica|aplicar|carga|cargar|pone|poner|modifica|modificar|cambia|cambiar)\b.*\b"
         r"(?:la\s+configuracion|el\s+ajuste|el\s+perfil|lo)\s+que\s+(?:te\s+)?(?:pedi|guardaste|usamos|hicimos)\b"
@@ -217,6 +218,13 @@ _AMBIGUOUS_GENERIC_REQUESTS: frozenset[str] = frozenset(
         "investiga eso",
         "busca",
         "exporta",
+        "eso mismo",
+        "lo mismo",
+        "lo anterior",
+        "la meta anterior",
+        "el objetivo anterior",
+        "ese mismo",
+        "esa misma",
     }
 )
 
@@ -775,6 +783,7 @@ class IntentRouter:
                 if not text_to_copy:
                     return {
                         "action": "clarify",
+                        "tool_name": "clipboard_manager",
                         "response": "Por favor indique qué texto desea copiar al portapapeles, señor.",
                         "skill_class": self._resolve_skill_class("clipboard_manager"),
                     }
@@ -835,6 +844,7 @@ class IntentRouter:
             ):
                 return {
                     "action": "clarify",
+                    "tool_name": "web_search",
                     "response": "Por favor especifique qué término desea buscar en el navegador, señor.",
                     "skill_class": self._resolve_skill_class("web_search"),
                 }
@@ -874,6 +884,7 @@ class IntentRouter:
             if core in bare_open_verbs:
                 return {
                     "action": "clarify",
+                    "tool_name": "app_launcher",
                     "response": "Por favor especifique qué aplicación desea abrir, señor.",
                     "skill_class": self._resolve_skill_class("app_launcher"),
                 }
@@ -888,6 +899,7 @@ class IntentRouter:
                 if candidate_app in _DEICTIC_APP_TARGETS or self._extract_deictic_references(candidate_app):
                     return {
                         "action": "clarify",
+                        "tool_name": "app_launcher",
                         "response": "Por favor especifique qué aplicación o programa concreto desea abrir, señor.",
                         "skill_class": self._resolve_skill_class("app_launcher"),
                     }

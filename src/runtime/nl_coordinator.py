@@ -65,6 +65,7 @@ from src.runtime.readiness import (
 from src.tools.tool_registry import (
     ExecutionChannel,
     MutabilityScope,
+    ToolDefinition,
     ToolRegistry,
     ToolRiskLevel,
 )
@@ -456,6 +457,7 @@ class NaturalLanguageCoordinator:
             else _resolve_default_proposal_ttl_seconds()
         )
         self._pending_clarification_prompt: Optional[str] = None
+        self._pending_clarification_question: Optional[str] = None
         self._last_goal_engine: Optional["GoalEngine"] = None
         self._lock: threading.RLock = threading.RLock()
         self._ephemeral_session_id: str = f"coordsess_{secrets.token_hex(12)}"
@@ -481,6 +483,7 @@ class NaturalLanguageCoordinator:
         """Descarta cualquier contexto temporal de aclaración pendiente (coordinador y GoalEngine)."""
         with self._lock:
             self._pending_clarification_prompt = None
+            self._pending_clarification_question = None
             ge = self._active_goal_engine_without_lazy_init()
             if ge is not None and hasattr(ge, "_pending_clarification_goal"):
                 try:
@@ -492,6 +495,7 @@ class NaturalLanguageCoordinator:
         """Invalida estados temporales y propuestas emitidas al cerrar o reiniciar la sesión."""
         with self._lock:
             self._pending_clarification_prompt = None
+            self._pending_clarification_question = None
             ge = self._active_goal_engine_without_lazy_init()
             if ge is not None and hasattr(ge, "_pending_clarification_goal"):
                 try:
@@ -683,13 +687,17 @@ class NaturalLanguageCoordinator:
 
         # Paso 3 — Resolución de ambigüedad (sin inferencia N8 ni despacho).
         if category == DeterministicIntentCategory.CLARIFY:
-            if det.goal_hint is not None or bool(det.deictic_references):
-                with self._lock:
-                    self._pending_clarification_prompt = raw_preserved
+            unverified_clarify_block = self._check_unverified_core_skill_intercept(raw_preserved, det)
+            if unverified_clarify_block is not None:
+                return unverified_clarify_block
             question = (
                 det.clarification_question
                 or "Necesito mayor precisión sobre el objetivo concreto antes de continuar."
             )
+            if det.goal_hint is not None or bool(det.deictic_references):
+                with self._lock:
+                    self._pending_clarification_prompt = raw_preserved
+                    self._pending_clarification_question = question
             return CoordinationResult(
                 intent_kind=CoordinationRouteKind.AMBIGUOUS,
                 status=CoordinationStatus.NEEDS_CLARIFICATION,
@@ -760,36 +768,176 @@ class NaturalLanguageCoordinator:
             deterministic_intent=det,
         )
 
+    @staticmethod
+    def _inspect_tool_registry_structure(candidate: ToolRegistry) -> tuple[str, str]:
+        """Distingue un `ToolRegistry` íntegro, uno vacío legítimo o uno estructuralmente incompleto."""
+        required_methods = (
+            "get",
+            "list_tools",
+            "validate_call",
+            "verify_instance_identity",
+            "is_mutable_call",
+            "export_tools_schema",
+        )
+        for method_name in required_methods:
+            if not callable(getattr(candidate, method_name, None)):
+                return "incomplete", f"invalid_tool_registry:incomplete_missing_{method_name}"
+
+        defs_map = getattr(candidate, "_definitions", None)
+        trusted_map = getattr(candidate, "_trusted_test_bindings", None)
+        if not isinstance(defs_map, Mapping) or not isinstance(trusted_map, Mapping):
+            return "incomplete", "invalid_tool_registry:incomplete_internals"
+
+        try:
+            listed = candidate.list_tools()
+        except Exception:
+            return "incomplete", "invalid_tool_registry:incomplete_list_failed"
+
+        if not isinstance(listed, tuple):
+            return "incomplete", "invalid_tool_registry:incomplete_list_type"
+
+        for key, defn in defs_map.items():
+            if (
+                not isinstance(key, str)
+                or not key.strip()
+                or not isinstance(defn, ToolDefinition)
+                or defn.tool_id != key
+            ):
+                return "incomplete", "invalid_tool_registry:incomplete_definition_entry"
+
+        if len(listed) == 0:
+            return "empty", "tool_registry_empty"
+        return "valid", "tool_registry_valid"
+
+    def _assess_tool_registry_integrity(self) -> tuple[str, Optional[ToolRegistry], str]:
+        """Clasifica el estado del catálogo sin depender de la disponibilidad de `SkillManager`."""
+        if self._provided_tool_registry is not _UNSET:
+            if self._provided_tool_registry is None:
+                return "absent", None, "invalid_tool_registry:absent"
+            if not isinstance(self._provided_tool_registry, ToolRegistry):
+                return "corrupt", None, "invalid_tool_registry:corrupt"
+            struct_state, reason_code = self._inspect_tool_registry_structure(
+                self._provided_tool_registry
+            )
+            if struct_state == "incomplete":
+                return "incomplete", None, reason_code
+            return struct_state, self._provided_tool_registry, reason_code
+
+        if self._skill_manager is not None:
+            eff = resolve_effective_tool_registry(self._skill_manager)
+            if eff is _INVALID_TOOL_REGISTRY_SENTINEL:
+                inst_dict = getattr(self._skill_manager, "__dict__", None)
+                if isinstance(inst_dict, Mapping) and "_registry" in inst_dict and inst_dict["_registry"] is None:
+                    return "absent", None, "invalid_tool_registry:absent"
+                try:
+                    if getattr(self._skill_manager, "tool_registry", _UNSET) is None:
+                        return "absent", None, "invalid_tool_registry:absent"
+                except Exception:
+                    return "corrupt", None, "invalid_tool_registry:corrupt"
+                return "corrupt", None, "invalid_tool_registry:corrupt"
+            if isinstance(eff, ToolRegistry):
+                struct_state, reason_code = self._inspect_tool_registry_structure(eff)
+                if struct_state == "incomplete":
+                    return "incomplete", None, reason_code
+                return struct_state, eff, reason_code
+
+        active_router = self._resolve_intent_router()
+        if active_router is not None:
+            router_dict = getattr(active_router, "__dict__", None)
+            if isinstance(router_dict, Mapping) and "_registry" in router_dict:
+                router_reg = router_dict["_registry"]
+                if router_reg is None:
+                    return "absent", None, "invalid_tool_registry:absent"
+                if not isinstance(router_reg, ToolRegistry):
+                    return "corrupt", None, "invalid_tool_registry:corrupt"
+                struct_state, reason_code = self._inspect_tool_registry_structure(router_reg)
+                if struct_state == "incomplete":
+                    return "incomplete", None, reason_code
+                return struct_state, router_reg, reason_code
+
+        if self._skill_manager is None:
+            return "absent", None, "invalid_tool_registry:absent"
+
+        default_reg = ToolRegistry.default_core_registry()
+        return "valid", default_reg, "tool_registry_default"
+
     def _check_unverified_core_skill_intercept(
         self,
         raw_input: str,
         det: DeterministicIntentResult,
     ) -> Optional[CoordinationResult]:
-        """Si una herramienta core en `SkillManager` fue suplantada antes de crear el manifiesto, bloquea fail-closed."""
-        if self._skill_manager is None:
-            return None
-        registry = self._resolve_tool_registry()
-        if not isinstance(registry, ToolRegistry):
-            # Si el ToolRegistry efectivo está corrupto, detectamos si la entrada apunta a una
-            # herramienta pública core para bloquear fail-closed en lugar de delegar al LLM.
-            default_reg = ToolRegistry.default_core_registry()
-            corrupt_probe = IntentRouter(
-                llm=None,  # type: ignore[arg-type]
-                tools=default_reg.export_tools_schema(),
-                registry=default_reg,
-            )
-            matched_corrupt = corrupt_probe.detect_local_skill(raw_input)
-            if isinstance(matched_corrupt, Mapping) and matched_corrupt.get("action") == "call_tool":
+        """Bloquea fail-closed intentos sobre herramientas core si el catálogo o identidad no son verificables."""
+        registry_state, registry, reason_code = self._assess_tool_registry_integrity()
+        default_reg = ToolRegistry.default_core_registry()
+        corrupt_probe = IntentRouter(
+            llm=None,  # type: ignore[arg-type]
+            tools=default_reg.export_tools_schema(),
+            registry=default_reg,
+        )
+        matched_core = corrupt_probe.detect_local_skill(raw_input)
+        core_action = matched_core.get("action") if isinstance(matched_core, Mapping) else None
+        is_core_tool_attempt = core_action in {"call_tool", "clarify"}
+
+        if registry_state in {"absent", "corrupt", "incomplete"}:
+            if is_core_tool_attempt:
                 return CoordinationResult(
                     intent_kind=CoordinationRouteKind.DIRECT_ACTION,
                     status=CoordinationStatus.FAILED,
                     raw_input=raw_input,
                     normalized_text=det.normalized_text,
-                    response_text="Despacho bloqueado (fail-closed): ToolRegistry inválido.",
-                    reason="invalid_tool_registry",
+                    response_text=(
+                        "Despacho bloqueado (fail-closed): ToolRegistry "
+                        f"{'ausente' if registry_state == 'absent' else ('incompleto' if registry_state == 'incomplete' else 'inválido')}."
+                    ),
+                    reason=reason_code,
                     deterministic_intent=det,
                 )
             return None
+
+        if not isinstance(registry, ToolRegistry):
+            return None
+
+        if registry_state == "empty":
+            if is_core_tool_attempt and isinstance(matched_core, Mapping):
+                probe_tool = str(matched_core.get("tool_name") or "").strip() or "unknown"
+                return CoordinationResult(
+                    intent_kind=CoordinationRouteKind.DIRECT_ACTION,
+                    status=CoordinationStatus.REJECTED,
+                    raw_input=raw_input,
+                    normalized_text=det.normalized_text,
+                    response_text=(
+                        f"Herramienta '{probe_tool}' bloqueada (fail-closed): "
+                        "el ToolRegistry activo está vacío (sin herramientas habilitadas)."
+                    ),
+                    rejected=True,
+                    reason=f"unregistered_or_empty_tool_registry:{probe_tool}",
+                    deterministic_intent=det,
+                )
+            return None
+
+        # Catálogo válido (completo o parcial): bloquear si el intento apunta a una herramienta core
+        # ausente o no pública en el catálogo efectivo (evita delegación silenciosa al LLM).
+        if is_core_tool_attempt and isinstance(matched_core, Mapping):
+            probe_tool = str(matched_core.get("tool_name") or "").strip()
+            probe_defn = registry.get(probe_tool) if probe_tool else None
+            if probe_defn is None or not probe_defn.expose_in_llm_catalog:
+                return CoordinationResult(
+                    intent_kind=CoordinationRouteKind.DIRECT_ACTION,
+                    status=CoordinationStatus.REJECTED,
+                    raw_input=raw_input,
+                    normalized_text=det.normalized_text,
+                    response_text=(
+                        f"Herramienta '{probe_tool or 'desconocida'}' rechazada: "
+                        "no está verificada ni expuesta en el catálogo activo de ToolRegistry."
+                    ),
+                    rejected=True,
+                    reason=f"unregistered_or_non_public_tool:{probe_tool or 'unknown'}",
+                    deterministic_intent=det,
+                )
+
+        if self._skill_manager is None:
+            return None
+
         skills_map = getattr(self._skill_manager, "skills", None)
         if not isinstance(skills_map, Mapping):
             return None
@@ -817,7 +965,7 @@ class NaturalLanguageCoordinator:
             registry=registry,
         )
         matched = probe_router.detect_local_skill(raw_input)
-        if not isinstance(matched, Mapping) or matched.get("action") != "call_tool":
+        if not isinstance(matched, Mapping) or matched.get("action") not in {"call_tool", "clarify"}:
             return None
         matched_tool = str(matched.get("tool_name") or "").strip()
         if matched_tool not in unverified_ids:
@@ -916,17 +1064,79 @@ class NaturalLanguageCoordinator:
         should_persist = bool(mutable_allowed and not self._is_private_mode())
         with self._lock:
             pending_prompt = self._pending_clarification_prompt
+            pending_question = self._pending_clarification_question
+
+        has_engine_pending = getattr(goal_engine, "_pending_clarification_goal", None) is not None
+        if has_engine_pending or pending_prompt:
+            extra_deictics = IntentRouter._extract_deictic_references(raw_extra)
+            extra_anchor = IntentRouter._has_concrete_entity_anchor(raw_extra, norm_extra)
+            if extra_deictics and not extra_anchor:
+                q_follow = (
+                    f"La aclaración mantiene una referencia ambigua ({', '.join(extra_deictics)}). "
+                    "¿A qué aplicación, juego, archivo u objetivo concreto se refiere?"
+                )
+                return CoordinationResult(
+                    intent_kind=CoordinationRouteKind.GOAL_PLANNING_N6,
+                    status=CoordinationStatus.NEEDS_CLARIFICATION,
+                    raw_input=raw_extra,
+                    normalized_text=norm_extra,
+                    response_text=q_follow,
+                    needs_clarification=True,
+                    clarification_questions=(q_follow,),
+                    reason="clarification_unresolved_deictic_reference",
+                )
 
         try:
-            if getattr(goal_engine, "_pending_clarification_goal", None) is not None:
+            if has_engine_pending:
                 submission = self._call_goal_method_with_persist(
                     goal_engine.clarify_pending_goal,
                     raw_extra,
                     persist=should_persist,
                 )
             elif pending_prompt:
-                combined = f"{pending_prompt}. Aclaración del usuario: {raw_extra}"
-                rejected_comb, reason_comb = IntentRouter.detect_policy_rejection(combined)
+                resolved_text: Optional[str] = None
+                resolved_ctx: Any = None
+                understanding = getattr(goal_engine, "understanding", None)
+                resolve_fn = getattr(understanding, "evaluate_and_resolve_clarification", None)
+                if callable(resolve_fn) and getattr(
+                    type(understanding), "__module__", ""
+                ).startswith("src.brain."):
+                    resolution = resolve_fn(
+                        pending_prompt,
+                        raw_extra,
+                        clarification_question=pending_question,
+                    )
+                    if (
+                        isinstance(resolution, tuple)
+                        and len(resolution) == 4
+                        and isinstance(resolution[0], bool)
+                    ):
+                        is_resolved, qs, cand_text, cand_ctx = resolution
+                        if not is_resolved:
+                            safe_qs = tuple(
+                                _sanitize_untrusted_text(q, max_len=240)
+                                for q in (qs or ())
+                                if isinstance(q, str) and q.strip()
+                            ) or ("¿Podría precisar el objetivo, aplicación o archivo concreto antes de planificar?",)
+                            return CoordinationResult(
+                                intent_kind=CoordinationRouteKind.GOAL_PLANNING_N6,
+                                status=CoordinationStatus.NEEDS_CLARIFICATION,
+                                raw_input=raw_extra,
+                                normalized_text=norm_extra,
+                                response_text=" ".join(safe_qs),
+                                needs_clarification=True,
+                                clarification_questions=safe_qs,
+                                reason="clarification_insufficient_or_contradictory",
+                            )
+                        resolved_text = cand_text
+                        resolved_ctx = cand_ctx
+
+                target_goal_text = (
+                    resolved_text
+                    if resolved_text is not None
+                    else f"{pending_prompt}. Aclaración del usuario: {raw_extra}"
+                )
+                rejected_comb, reason_comb = IntentRouter.detect_policy_rejection(target_goal_text)
                 if rejected_comb:
                     return CoordinationResult(
                         intent_kind=CoordinationRouteKind.POLICY_REJECTION,
@@ -937,9 +1147,10 @@ class NaturalLanguageCoordinator:
                         rejected=True,
                         reason="policy_violation_in_clarification",
                     )
-                submission = self._call_goal_method_with_persist(
+                submission = self._call_goal_submit_with_context_and_persist(
                     goal_engine.submit_goal,
-                    combined,
+                    target_goal_text,
+                    context=resolved_ctx,
                     persist=should_persist,
                 )
             else:
@@ -963,6 +1174,7 @@ class NaturalLanguageCoordinator:
         if result.status == CoordinationStatus.PLAN_READY:
             with self._lock:
                 self._pending_clarification_prompt = None
+                self._pending_clarification_question = None
         return result
 
     @staticmethod
@@ -979,33 +1191,41 @@ class NaturalLanguageCoordinator:
             return fn(text, persist=persist)
         return fn(text)
 
+    @staticmethod
+    def _call_goal_submit_with_context_and_persist(
+        fn: Callable[..., Any],
+        text: str,
+        *,
+        context: Optional[Any],
+        persist: bool,
+    ) -> Any:
+        """Invoca `submit_goal` propagando `context` explícito y `persist` según la firma del motor."""
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            supports_persist = "persist" in params or has_varkw
+            supports_context = "context" in params
+        except (TypeError, ValueError):
+            supports_persist = False
+            supports_context = False
+        kwargs: dict[str, Any] = {}
+        if supports_persist:
+            kwargs["persist"] = persist
+        if supports_context and context is not None:
+            kwargs["context"] = context
+        return fn(text, **kwargs)
+
     # ------------------------------------------------------------------
     # Resolución de Dependencias y Fronteras de Seguridad
     # ------------------------------------------------------------------
 
     def _resolve_tool_registry(self) -> Any:
-        """Obtiene el `ToolRegistry` efectivo aplicando semántica fail-closed ante corrupción."""
-        if self._provided_tool_registry is not _UNSET:
-            if isinstance(self._provided_tool_registry, ToolRegistry):
-                return self._provided_tool_registry
+        """Obtiene el `ToolRegistry` efectivo aplicando semántica fail-closed ante ausencia o corrupción."""
+        registry_state, registry, _reason = self._assess_tool_registry_integrity()
+        if registry_state in {"absent", "corrupt", "incomplete"} or not isinstance(registry, ToolRegistry):
             return _INVALID_TOOL_REGISTRY_SENTINEL
-
-        if self._skill_manager is not None:
-            eff = resolve_effective_tool_registry(self._skill_manager)
-            if eff is _INVALID_TOOL_REGISTRY_SENTINEL:
-                return _INVALID_TOOL_REGISTRY_SENTINEL
-            if isinstance(eff, ToolRegistry):
-                return eff
-
-        active_router = self._resolve_intent_router()
-        if active_router is not None:
-            router_reg = getattr(active_router, "_registry", None)
-            if router_reg is not None:
-                if isinstance(router_reg, ToolRegistry):
-                    return router_reg
-                return _INVALID_TOOL_REGISTRY_SENTINEL
-
-        return ToolRegistry.default_core_registry()
+        return registry
 
     def _resolve_readiness(self) -> tuple[bool, Optional[RuntimeReadiness], Optional[str]]:
         """Resuelve la instancia compartida de `RuntimeReadiness` sin crear copias paralelas."""

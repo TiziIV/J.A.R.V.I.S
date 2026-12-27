@@ -127,6 +127,28 @@ _AMBIGUOUS_EXACT: frozenset[str] = frozenset(
         "buscá",
         "exporta",
         "exportá",
+        "eso mismo",
+        "lo mismo",
+        "lo anterior",
+        "la meta anterior",
+        "el objetivo anterior",
+        "ese mismo",
+        "esa misma",
+        "mejor",
+        "algo",
+        "eso",
+        "esto",
+        "cualquiera",
+        "lo que sea",
+        "no se",
+        "ninguno",
+        "ninguna",
+        "nada",
+        "si",
+        "no",
+        "ok",
+        "vale",
+        "dale",
     }
 )
 
@@ -136,12 +158,48 @@ _UNRESOLVED_DEICTIC_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:este|esta|ese|esa|aquel|aquella)\s+"
         r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|proceso|ventana|objetivo|meta)\b"
     ),
-    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion|objetivo)\s+anterior\b"),
+    re.compile(r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicacion|objetivo|meta)\s+anterior\b"),
+    re.compile(r"\b(?:eso\s+mismo|lo\s+mismo|lo\s+anterior|ese\s+mismo|esa\s+misma)\b"),
 )
 
 _DEICTIC_TARGET_VERB_RE: re.Pattern[str] = re.compile(
     r"\b(?:arregla|arreglalo|modifica|modificalo|edita|editalo|cambia|cambialo|"
-    r"analiza|analizalo|optimiza|optimizalo)\s+(?:eso|esto|aquello|lo\s+mismo|lo\s+anterior)\b"
+    r"analiza|analizalo|optimiza|optimizalo)\s+(?:eso|esto|aquello|lo\s+mismo|lo\s+anterior|eso\s+mismo)\b"
+)
+
+_GOAL_NEGATION_RE: re.Pattern[str] = re.compile(
+    r"\b(?:no\s+quiero|no\s+hagas|no\s+analices|no\s+optimices|no\s+edites|no\s+planifiques|"
+    r"no\s+hay\s+(?:objetivo|meta|programa|juego|archivo)|no\s+es\s+para\s+ningun(?:o|a)?|"
+    r"ningun(?:o|a)?|para\s+nada)\b"
+)
+
+_AFFIRMATIVE_MUTATION_DIRECTIVE_RE: re.Pattern[str] = re.compile(
+    r"(?<!no\s)(?<!sin\s)\b(?:edita|editar|modifica|modificar|cambia|cambiar|"
+    r"sobrescribi|sobrescribir|borra|borrar|elimina|eliminar)\b"
+)
+
+_FILE_DEICTIC_RE: re.Pattern[str] = re.compile(
+    r"\b(?:archivo|fichero|documento|carpeta|configuracion)\b"
+)
+
+_INFINITIVE_CLAUSE_STARTERS: frozenset[str] = frozenset(
+    {
+        "mejorar",
+        "optimizar",
+        "analizar",
+        "diagnosticar",
+        "investigar",
+        "configurar",
+        "reparar",
+        "arreglar",
+        "editar",
+        "modificar",
+        "exportar",
+        "acelerar",
+        "limpiar",
+        "aumentar",
+        "reducir",
+    }
 )
 
 _KNOWN_GAMES_AND_APPS: tuple[str, ...] = (
@@ -317,15 +375,39 @@ class GoalUnderstandingEngine:
         run_ai_enrichment: bool = True,
         untrusted_n8_context: Optional[str] = None,
     ) -> Goal:
-        """Incorpora aclaración del usuario sobre un objetivo ambiguo y reevalúa su definición."""
+        """Incorpora aclaración del usuario sobre un objetivo ambiguo sin reactivar deixis resueltas."""
         extra = (clarification_text or "").strip()
         if not extra:
             raise GoalPlanningError("La aclaración proporcionada no puede estar vacía.")
-        seed_context = self._extract_explicit_clarification_anchor(extra, base=goal.context)
-        combined = f"{goal.raw_input}. Aclaración del usuario: {extra}"
+
+        is_resolved, questions, resolved_text, merged_ctx = self.evaluate_and_resolve_clarification(
+            goal.raw_input,
+            extra,
+            base_context=goal.context,
+            clarification_question=goal.clarification_questions[0] if goal.clarification_questions else None,
+        )
+        if not is_resolved:
+            kept_ctx = GoalContext.from_dict(merged_ctx.to_dict())
+            updated = Goal(
+                raw_input=goal.raw_input,
+                interpreted_summary=goal.interpreted_summary,
+                goal_type=GoalType.AMBIGUOUS,
+                status=GoalStatus.AWAITING_CLARIFICATION,
+                success_criteria=goal.success_criteria,
+                constraints=Constraints.from_dict(goal.constraints.to_dict()),
+                required_capabilities=RequiredCapabilities(),
+                context=kept_ctx,
+                needs_clarification=True,
+                clarification_questions=questions,
+                missing_info=list(goal.missing_info),
+            )
+            updated.goal_id = goal.goal_id
+            updated.created_at = goal.created_at
+            return updated
+
         updated = self.interpret(
-            combined,
-            initial_context=seed_context,
+            resolved_text,
+            initial_context=merged_ctx,
             explicit_constraints=goal.constraints,
             untrusted_n8_context=untrusted_n8_context,
             run_ai_enrichment=run_ai_enrichment,
@@ -333,6 +415,263 @@ class GoalUnderstandingEngine:
         updated.goal_id = goal.goal_id
         updated.created_at = goal.created_at
         return updated
+
+    def evaluate_and_resolve_clarification(
+        self,
+        original_prompt: str,
+        clarification_text: str,
+        *,
+        base_context: Optional[GoalContext] = None,
+        clarification_question: Optional[str] = None,
+    ) -> tuple[bool, list[str], str, GoalContext]:
+        """Separa mensaje original, pregunta, respuesta y objetivo resuelto validando deixis y contradicciones.
+
+        Evita que pronombres deícticos ya respondidos (p. ej. "este objetivo") invaliden una respuesta
+        explícita válida, y bloquea respuestas genéricas, vacías, contradictorias o aún deícticas.
+        """
+        _ = clarification_question  # Trazabilidad explícita de la etapa de aclaración sin reintroducir deixis.
+        orig = (original_prompt or "").strip()
+        extra = (clarification_text or "").strip()
+        base_ctx = GoalContext.from_dict(base_context.to_dict()) if base_context else GoalContext()
+        merged_base = self._extract_context(orig, base=base_ctx)
+
+        if not extra:
+            return (
+                False,
+                ["La aclaración está vacía. Indicá el objetivo concreto, aplicación o archivo específico."],
+                orig,
+                merged_base,
+            )
+
+        extra_collapsed = " ".join(re.sub(r"[^\w\sáéíóúüñ]", " ", extra.lower()).split())
+        extra_no_acc = _strip_accents_lower(extra_collapsed)
+
+        # 1) Respuestas vacías, meramente afirmativas/negativas o genéricas nunca resuelven un objetivo.
+        ambiguous_exact_no_acc = {_strip_accents_lower(item) for item in _AMBIGUOUS_EXACT}
+        if not extra_no_acc or extra_no_acc in ambiguous_exact_no_acc:
+            return (
+                False,
+                [
+                    "La respuesta es demasiado genérica para identificar un objetivo concreto. "
+                    "¿Qué aplicación, juego, archivo o meta específica deseas abordar?"
+                ],
+                orig,
+                merged_base,
+            )
+
+        # 2) Detección de respuestas contradictorias o negación de la referencia pendiente.
+        extra_anchor_only = self._extract_explicit_clarification_anchor(extra, base=None)
+        extra_ctx_only = self._extract_context(extra, base=extra_anchor_only)
+        has_explicit_anchor = bool(
+            extra_ctx_only.target_app
+            or extra_ctx_only.target_paths
+            or extra_ctx_only.extra.get("urls")
+        )
+
+        if _GOAL_NEGATION_RE.search(extra_no_acc) or re.search(
+            r"\b(?:no\s+se|ni\s+idea|cualquiera\s+de\s+los\s+dos|o\s+no\b)",
+            extra_no_acc,
+        ):
+            return (
+                False,
+                [
+                    "La aclaración niega el objetivo o resulta ambigua/contradictoria. "
+                    "Indicá inequívocamente qué objetivo concreto querés analizar o planificar."
+                ],
+                orig,
+                merged_base,
+            )
+
+        has_read_only_directive = any(_strip_accents_lower(pat) in extra_no_acc for pat in _READ_ONLY_PATTERNS)
+        if has_read_only_directive and _AFFIRMATIVE_MUTATION_DIRECTIVE_RE.search(extra_no_acc):
+            return (
+                False,
+                [
+                    "La respuesta contiene instrucciones contradictorias entre modo solo lectura y modificación. "
+                    "¿Querés únicamente un análisis de solo lectura o planificar cambios específicos?"
+                ],
+                orig,
+                merged_base,
+            )
+
+        anchor_low = _strip_accents_lower(extra_ctx_only.target_app or "")
+        if anchor_low and re.search(
+            rf"\b(?:no\s+(?:es\s+)?(?:para\s+)?|pero\s+no\s+(?:para\s+)?){re.escape(anchor_low)}\b",
+            extra_no_acc,
+        ):
+            return (
+                False,
+                [
+                    "La respuesta se contradice respecto de la entidad objetivo indicada. "
+                    "¿Podés confirmar de forma inequívoca a qué programa o meta te referís?"
+                ],
+                orig,
+                merged_base,
+            )
+
+        if re.search(
+            r"\b(?:pero|aunque|y)\s+no\s+(?:es|era|son|para|usar|modificar|editar)\b",
+            extra_no_acc,
+        ):
+            return (
+                False,
+                [
+                    "La aclaración contiene cláusulas negativas contradictorias. "
+                    "Indicá de forma clara e inequívoca qué entidad u objetivo deseas planificar."
+                ],
+                orig,
+                merged_base,
+            )
+
+        # 3) Si la propia respuesta conserva referencias deícticas sin un ancla explícita propia.
+        extra_deictics = [
+            m.group(0).strip()
+            for pattern in _UNRESOLVED_DEICTIC_PATTERNS
+            for m in pattern.finditer(extra_no_acc)
+        ]
+        if not extra_deictics:
+            verb_deictic = _DEICTIC_TARGET_VERB_RE.search(extra_no_acc)
+            if verb_deictic:
+                extra_deictics.append(verb_deictic.group(0).strip())
+        if extra_deictics and not has_explicit_anchor:
+            return (
+                False,
+                [
+                    f"La aclaración sigue usando una referencia ambigua ({', '.join(dict.fromkeys(extra_deictics))}). "
+                    "Nombrá explícitamente la aplicación, archivo u objetivo concreto."
+                ],
+                orig,
+                merged_base,
+            )
+
+        # Si el usuario responde solo con una categoría genérica sin nombre ("un programa", "el archivo").
+        if (
+            not has_explicit_anchor
+            and re.fullmatch(
+                r"(?:(?:es\s+para|me\s+refiero\s+a)\s+)?(?:el|la|un|una)?\s*"
+                r"(?:programa|juego|aplicacion|app|archivo|carpeta|documento|objetivo|meta)",
+                extra_no_acc,
+            )
+        ):
+            return (
+                False,
+                ["No nombraste una entidad concreta. ¿Cuál es el nombre específico del programa, juego o archivo?"],
+                orig,
+                merged_base,
+            )
+
+        # Si el mensaje original requería inequívocamente un archivo y solo se nombró una app sin ruta.
+        orig_no_acc = _strip_accents_lower(" ".join(orig.split()))
+        if (
+            orig_no_acc
+            and _FILE_DEICTIC_RE.search(orig_no_acc)
+            and any(w in orig_no_acc for w in ("edita", "editar", "modifica", "modificar", "archivo anterior"))
+            and not merged_base.target_paths
+            and not extra_ctx_only.target_paths
+        ):
+            return (
+                False,
+                ["El pedido original requiere identificar un archivo concreto o ruta explícita antes de planificar."],
+                orig,
+                merged_base,
+            )
+
+        # Construimos el contexto combinado legítimamente disponible (jamás desde N8).
+        merged_ctx = self._extract_explicit_clarification_anchor(extra, base=merged_base)
+        merged_ctx = self._extract_context(extra, base=merged_ctx)
+
+        # Evaluamos si `extra` aporta por sí misma un objetivo suficientemente concreto o un ancla válida.
+        extra_goal_type = self._classify_goal_type(extra)
+        extra_ambiguous, extra_qs = self._detect_ambiguity(extra, extra_goal_type, extra_ctx_only)
+
+        orig_type = self._classify_goal_type(orig)
+        orig_stem_no_deixis = self._strip_resolved_deictic_phrases(orig)
+        orig_is_pure_generic = orig_no_acc in ambiguous_exact_no_acc
+
+        if has_explicit_anchor:
+            # Una respuesta ancla ("Es para Blender", "El programa es Bloc de notas") solo resuelve
+            # el pedido si el contexto pendiente ya definía una intención concreta no genérica.
+            if (orig_is_pure_generic or orig_type == GoalType.GENERAL) and not orig:
+                return (
+                    False,
+                    ["Falta contexto pendiente que defina qué operación o análisis deseas realizar."],
+                    orig,
+                    merged_base,
+                )
+            if orig_is_pure_generic and extra_goal_type == GoalType.GENERAL:
+                return (
+                    False,
+                    [
+                        f"Identificaste la entidad ({extra_ctx_only.target_app or 'objetivo'}), "
+                        "pero aún falta indicar qué querés analizar, diagnosticar u optimizar."
+                    ],
+                    orig,
+                    merged_ctx,
+                )
+            anchor_label = (
+                extra_ctx_only.target_app
+                or (extra_ctx_only.target_paths[0] if extra_ctx_only.target_paths else None)
+                or (extra_ctx_only.extra.get("urls", [None])[0])
+                or extra
+            )
+            resolved_text = self._build_resolved_goal_text(orig, anchor_label, is_anchor=True)
+            return True, [], resolved_text, merged_ctx
+
+        if extra_ambiguous:
+            return False, extra_qs, orig, merged_base
+
+        # `extra` define por sí sola una meta concreta (p. ej. "Mejorar el rendimiento de mi PC"):
+        # la incorporamos sin conservar pronombres deícticos del mensaje original.
+        if orig_stem_no_deixis and not orig_is_pure_generic:
+            resolved_text = f"{orig_stem_no_deixis}: {extra}"
+        else:
+            resolved_text = extra
+        return True, [], resolved_text, merged_ctx
+
+    @staticmethod
+    def _strip_resolved_deictic_phrases(original_prompt: str) -> str:
+        """Elimina pronombres deícticos ya aclarados preservando verbos, hardware y restricciones."""
+        cleaned = (original_prompt or "").strip()
+        if not cleaned:
+            return ""
+        # Preservamos mayúsculas/tildes reemplazando case-insensitive sobre equivalentes sin tildes seguros.
+        deictic_raw_re = re.compile(
+            r"\b(?:este|esta|ese|esa|aquel|aquella)\s+"
+            r"(?:programa|juego|aplicaci[oó]n|app|archivo|carpeta|documento|proceso|ventana|objetivo|meta)\b|"
+            r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicaci[oó]n|objetivo|meta)\s+anterior\b|"
+            r"\b(?:para|sobre|respecto\s+a)\s+(?:eso|esto|aquello)\b",
+            flags=re.IGNORECASE,
+        )
+        cleaned = deictic_raw_re.sub("", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" .,:;")
+        return cleaned
+
+    @classmethod
+    def _build_resolved_goal_text(
+        cls,
+        original_prompt: str,
+        clarification_label: str,
+        *,
+        is_anchor: bool = False,
+    ) -> str:
+        """Sustituye el deíctico resuelto en el texto original sin volver a activar el detector."""
+        orig = (original_prompt or "").strip()
+        if not orig:
+            return clarification_label
+        deictic_raw_re = re.compile(
+            r"\b(?:este|esta|ese|esa|aquel|aquella)\s+"
+            r"(?:programa|juego|aplicaci[oó]n|app|archivo|carpeta|documento|proceso|ventana|objetivo|meta)\b|"
+            r"\b(?:el|la)\s+(?:archivo|programa|juego|aplicaci[oó]n|objetivo|meta)\s+anterior\b",
+            flags=re.IGNORECASE,
+        )
+        if deictic_raw_re.search(orig):
+            replaced = deictic_raw_re.sub(clarification_label, orig, count=1)
+            replaced = deictic_raw_re.sub("", replaced)
+            return re.sub(r"\s{2,}", " ", replaced).strip()
+        stem = cls._strip_resolved_deictic_phrases(orig)
+        if is_anchor and stem:
+            return f"{stem} ({clarification_label})"
+        return f"{stem}: {clarification_label}" if stem else clarification_label
 
     @staticmethod
     def _extract_explicit_clarification_anchor(
@@ -347,13 +686,21 @@ class GoalUnderstandingEngine:
         norm = _strip_accents_lower(clarification_text)
         anchor_match = re.search(
             r"\b(?:es\s+para|me\s+refiero\s+a|el\s+juego\s+es|el\s+programa\s+es|"
-            r"la\s+aplicacion\s+es|la\s+app\s+es)\s+(?:el\s+|la\s+)?([a-z0-9][a-z0-9_.\- ]{1,38})",
+            r"la\s+aplicacion\s+es|la\s+app\s+es|el\s+objetivo\s+es|la\s+finalidad\s+es)\s+"
+            r"(?:el\s+|la\s+|al\s+)?([a-z0-9][a-z0-9_.\- ]{1,38})",
             norm,
         )
         if anchor_match:
-            candidate = anchor_match.group(1).strip(" .,:;!?")
+            raw_candidate = re.split(
+                r"\b(?:pero|sino|aunque|porque|y\s+no)\b",
+                anchor_match.group(1),
+                maxsplit=1,
+            )[0]
+            candidate = raw_candidate.strip(" .,:;!?")
             candidate_norm = _strip_accents_lower(candidate)
+            tokens = candidate_norm.split()
             has_deixis = any(p.search(candidate_norm) for p in _UNRESOLVED_DEICTIC_PATTERNS)
+            has_negation = bool(re.search(r"\b(?:no|sin|ningun|ninguna|ninguno)\b", candidate_norm))
             generic_words = {
                 "eso",
                 "esto",
@@ -368,8 +715,24 @@ class GoalUnderstandingEngine:
                 "aplicacion",
                 "app",
                 "archivo",
+                "objetivo",
+                "meta",
+                "ninguno",
+                "ninguna",
+                "mismo",
+                "anterior",
             }
-            if candidate and not has_deixis and candidate_norm not in generic_words:
+            starts_with_goal_verb = bool(tokens and tokens[0] in _INFINITIVE_CLAUSE_STARTERS)
+            looks_like_file_prefix = candidate_norm.startswith(("archivo ", "documento ", "fichero "))
+            if (
+                candidate
+                and not has_deixis
+                and not has_negation
+                and not starts_with_goal_verb
+                and not looks_like_file_prefix
+                and len(tokens) <= 4
+                and candidate_norm not in generic_words
+            ):
                 ctx.target_app = candidate
         return ctx
 
